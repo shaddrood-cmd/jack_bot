@@ -3,7 +3,8 @@
 #  Hébergement : Render
 #
 #  Règles :
-#   - on répond par MESSAGE PRIVÉ au bot
+#   - on parle au bot par MESSAGE PRIVÉ ; il propose un menu de commandes
+#     (!réponse, !commande2, !commande3)
 #   - 1 seule réponse par personne et par période de 24 h (de midi à midi)
 #   - le bot répond seulement "Bonne réponse" ou "Mauvaise réponse"
 #
@@ -140,20 +141,26 @@ intents.dm_messages = True
 
 client = discord.Client(intents=intents)
 
-# Mémoire : qui a déjà utilisé sa tentative pendant la période en cours
-# (remise à zéro si le bot redémarre)
-deja_tente: set[int] = set()
+# Mémoire (remise à zéro si le bot redémarre)
+deja_tente: set[int] = set()         # a déjà utilisé sa tentative pendant la période en cours
+attend_reponse: set[int] = set()     # a tapé !réponse et doit envoyer sa réponse
 periode_courante: str = ""
-verrou = asyncio.Lock()  # évite deux messages envoyés exactement en même temps
+verrou = asyncio.Lock()              # évite deux messages envoyés exactement en même temps
 
-AIDE = (
-    "🎄 **Comment jouer**\n"
-    "• Envoie-moi ici, en message privé, ce que tu vois sur l'image.\n"
-    "• Si tu es de la guilde, précise le nom de ton personnage.\n"
-    "• **1 seule réponse par période de 24 h** (de midi à midi) : réfléchis bien !\n"
-    "• Je te dirai seulement si c'est bon ou faux.\n"
-    "• Ne donne jamais ta réponse dans les salons publics."
+MENU = (
+    "👋 Salut ! Je ne comprends que certaines commandes. Choisis-en une :\n"
+    "• `!réponse` → donner ta réponse\n"
+    "• `!commande2` → bientôt disponible\n"
+    "• `!commande3` → bientôt disponible"
 )
+
+INVITE_REPONSE = (
+    "✍️ Envoie maintenant ta réponse dans ton prochain message : ce que tu vois sur l'image, "
+    "et le nom de ton personnage si tu es de la guilde.\n"
+    "⚠️ **1 seule réponse par période de 24 h** (de midi à midi) : réfléchis bien !"
+)
+
+BIENTOT = "🚧 Cette commande n'est pas encore disponible."
 
 
 def rafraichir_periode() -> None:
@@ -164,6 +171,60 @@ def rafraichir_periode() -> None:
         periode_courante = actuelle
         deja_tente.clear()
         logger.info(f"Nouvelle période : {actuelle}")
+
+
+def lire_commande(texte: str) -> tuple[str, str]:
+    """'!Réponse  grenouille' -> ('!reponse', 'grenouille'). Pas une commande -> ('', texte)."""
+    if not texte.startswith("!"):
+        return "", texte
+    morceaux = texte.split(maxsplit=1)
+    commande = unicodedata.normalize("NFKD", morceaux[0].lower())
+    commande = "".join(c for c in commande if not unicodedata.combining(c))
+    return commande, (morceaux[1].strip() if len(morceaux) > 1 else "")
+
+
+def message_deja_tente() -> str:
+    prochain = int(prochain_reset(maintenant()).timestamp())
+    return f"⏳ Tu as déjà utilisé ta tentative. Prochaine possible <t:{prochain}:R> (à midi)."
+
+
+async def trouver_membre(message: discord.Message):
+    """Renvoie le membre du serveur, ou None (après avoir prévenu le joueur)."""
+    guild = client.get_guild(SERVER_ID)
+    if not guild:
+        await message.channel.send("⚠️ Serveur introuvable, préviens un organisateur.")
+        return None
+    member = guild.get_member(message.author.id)
+    if member is not None:
+        return member
+    try:
+        return await guild.fetch_member(message.author.id)
+    except discord.NotFound:
+        await message.channel.send("❌ Tu dois être membre du serveur pour participer.")
+    except discord.HTTPException:
+        await message.channel.send("⚠️ Erreur Discord, réessaie dans un instant (ta tentative n'est pas comptée).")
+    return None
+
+
+async def tenter_reponse(message: discord.Message, texte: str) -> None:
+    """Enregistre la tentative du joueur et répond Bonne / Mauvaise réponse."""
+    member = await trouver_membre(message)
+    if member is None:
+        return
+
+    # Une seule tentative par période : on vérifie et on enregistre d'un bloc
+    async with verrou:
+        rafraichir_periode()
+        if member.id in deja_tente:
+            await message.channel.send(message_deja_tente())
+            return
+        correct = reponse_correcte(texte)
+        deja_tente.add(member.id)  # la tentative est comptée tout de suite
+
+    # Visible dans les logs Render (pour repérer les noms de personnages)
+    logger.info(f"Tentative de {member} ({member.id}) : {'OK' if correct else 'faux'} — {texte!r}")
+
+    await message.channel.send("Bonne réponse" if correct else "Mauvaise réponse")
 
 
 @client.event
@@ -180,50 +241,44 @@ async def on_message(message: discord.Message):
     if message.author.bot or message.guild is not None:
         return
 
+    uid = message.author.id
     texte = (message.content or "").strip()
+    commande, arguments = lire_commande(texte)
 
-    if texte.lower().startswith(("!aide", "!regles", "!règles", "!help")):
-        await message.channel.send(AIDE)
+    # ---------- !réponse ----------
+    if commande == "!reponse":
+        attend_reponse.discard(uid)
+        async with verrou:
+            rafraichir_periode()
+            if uid in deja_tente:
+                await message.channel.send(message_deja_tente())
+                return
+        if arguments:                       # "!réponse grenouille" en un seul message
+            await tenter_reponse(message, arguments)
+        else:                               # "!réponse" seul : on attend le message suivant
+            attend_reponse.add(uid)
+            await message.channel.send(INVITE_REPONSE)
         return
 
-    if not texte:
-        await message.channel.send("📝 Envoie ta réponse **en texte**. Tape `!aide` pour les règles.")
+    # ---------- commandes pas encore actives ----------
+    if commande in ("!commande2", "!commande3"):
+        attend_reponse.discard(uid)
+        await message.channel.send(BIENTOT)
         return
 
-    guild = client.get_guild(SERVER_ID)
-    if not guild:
-        await message.channel.send("⚠️ Serveur introuvable, préviens un organisateur.")
+    # ---------- autre commande inconnue ----------
+    if commande:
+        attend_reponse.discard(uid)
+        await message.channel.send(MENU)
         return
 
-    member = guild.get_member(message.author.id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(message.author.id)
-        except discord.NotFound:
-            await message.channel.send("❌ Tu dois être membre du serveur pour participer.")
-            return
-        except discord.HTTPException:
-            await message.channel.send("⚠️ Erreur Discord, réessaie dans un instant (ta tentative n'est pas comptée).")
-            return
+    # ---------- message normal ----------
+    if uid in attend_reponse and texte:     # le joueur vient de taper !réponse
+        attend_reponse.discard(uid)
+        await tenter_reponse(message, texte)
+        return
 
-    # Une seule tentative par période : on vérifie et on enregistre d'un bloc
-    async with verrou:
-        rafraichir_periode()
-
-        if member.id in deja_tente:
-            prochain = int(prochain_reset(maintenant()).timestamp())
-            await message.channel.send(
-                f"⏳ Tu as déjà utilisé ta tentative. Prochaine possible <t:{prochain}:R> (à midi)."
-            )
-            return
-
-        correct = reponse_correcte(texte)
-        deja_tente.add(member.id)  # la tentative est comptée tout de suite
-
-    # Visible dans les logs Render (pour repérer les noms de personnages)
-    logger.info(f"Tentative de {member} ({member.id}) : {'OK' if correct else 'faux'} — {texte!r}")
-
-    await message.channel.send("Bonne réponse" if correct else "Mauvaise réponse")
+    await message.channel.send(MENU)        # il parle "au hasard" : on lui montre les commandes
 
 
 # ================================================================
