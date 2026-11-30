@@ -1,22 +1,31 @@
 # ================================================================
-#  Jack – Attribution de rôles via MP (24 énigmes)
+#  Jack – Événement de Noël : "l'image mystère"
 #  Hébergement : Render
+#
+#  Règles :
+#   - on répond par MESSAGE PRIVÉ au bot
+#   - 1 seule réponse par personne et par période de 24 h (de midi à midi)
+#   - le bot répond seulement "Bonne réponse" ou "Mauvaise réponse"
+#
+#  Variables d'environnement (Render → Environment) :
+#   DISCORD_TOKEN  le token du bot
+#   SERVER_ID      l'ID du serveur de la guilde
+#   REPONSES       réponses acceptées, séparées par ";"  ex : grenouille; une grenouille
+#   MAX_MOTS       (optionnel) nb max de mots par message, 20 par défaut
 # ================================================================
 
-import os
+import asyncio
 import logging
+import os
+import re
+import unicodedata
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
+from zoneinfo import ZoneInfo
 
 import discord
-from discord.ext import commands
-from unidecode import unidecode
 
 from keep_alive import start_web
-
-# ------------------------------------------------
-# Mini serveur web (Render)
-# ------------------------------------------------
-start_web()
 
 # ------------------------------------------------
 # (Optionnel) .env en local
@@ -32,37 +41,18 @@ except Exception:
 # ================================================================
 TOKEN = os.environ.get("DISCORD_TOKEN")
 SERVER_ID = int(os.environ.get("SERVER_ID", "0"))
-LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "0"))  # 0 = désactivé
+MAX_MOTS = int(os.environ.get("MAX_MOTS", "20"))
 
-# ================================================================
-# ÉNIGMES (numéro -> (réponse, role_id))
-# ================================================================
-ENIGMES = {
-    "1": ("suis la lumiere", 1442871050487468142),
-    "2": ("centrolenidae", 1442871095178035353),
-    "3": ("tradition", 1442871100299280385),
-    "4": ("passe", 1442871103574900826),
-    "5": ("etincelle", 1442871105839698000),
-    "6": ("anoure", 1442871107890708574),
-    "7": ("trois", 1442871110168346826),
-    "8": ("ovipare", 1442871112399589477),
-    "9": ("minimum", 1442871114291482674),
-    "10": ("kymz", 1442871116556271726),
-    "11": ("quand la neige se tait les traces parlent encore", 1442871118313816185),
-    "12": ("sept", 1442871120356442192),
-    "13": ("boussole", 1442871122629627965),
-    "14": ("craft", 1442871124013613108),
-    "15": ("mouche", 1442871126484189264),
-    "16": ("rond rond carre etoile carre", 1442871128396664872),
-    "17": ("fais quelque chose", 1442871130158268426),
-    "18": ("ranidae", 1442871132121333770),
-    "19": ("shmouk yimb brel", 1442871133589209153),
-    "20": ("chant", 1442871136193871945),
-    "21": ("cinq", 1442871138031112202),
-    "22": ("quarante-deux", 1442871140228796476),
-    "23": ("treize", 1442871141986205832),
-    "24": ("POECHENELLEKELDER", 1442871143609663511),
-}
+FUSEAU = ZoneInfo("Europe/Paris")
+HEURE_RESET = 12  # chaque jour à 12h, tout le monde peut rejouer
+
+
+def charger_reponses(brut: str) -> list[str]:
+    """'grenouille; une grenouille' -> ['grenouille', 'une grenouille']"""
+    return [r.strip() for r in (brut or "").split(";") if r.strip()]
+
+
+REPONSES = charger_reponses(os.environ.get("REPONSES", ""))
 
 # ================================================================
 # LOGGING
@@ -83,6 +73,64 @@ logger.addHandler(console)
 logger.addHandler(file)
 
 # ================================================================
+# OUTILS : réponses
+# ================================================================
+def mots(texte: str) -> list[str]:
+    """Minuscules, sans accents ni ponctuation -> liste de mots."""
+    if not texte:
+        return []
+    sans_accents = unicodedata.normalize("NFKD", texte)
+    sans_accents = "".join(c for c in sans_accents if not unicodedata.combining(c))
+    return re.findall(r"[a-z0-9]+", sans_accents.lower())
+
+
+def reponse_correcte(message: str) -> bool:
+    """Vrai si le message contient (en mots entiers) une des réponses acceptées.
+
+    Le message peut aussi contenir le nom du personnage. Au-delà de MAX_MOTS
+    mots on refuse, pour éviter d'envoyer une liste de propositions.
+    """
+    mots_message = mots(message)
+    if not mots_message or len(mots_message) > MAX_MOTS:
+        return False
+
+    for reponse in REPONSES:
+        cible = mots(reponse)
+        if not cible:
+            continue
+        n = len(cible)
+        for i in range(len(mots_message) - n + 1):
+            if mots_message[i : i + n] == cible:
+                return True
+    return False
+
+
+# ================================================================
+# OUTILS : périodes de 24 h "midi -> midi" (heure de Paris)
+# ================================================================
+def maintenant() -> datetime:
+    return datetime.now(FUSEAU)
+
+
+def periode_id(moment: datetime) -> str:
+    """Identifiant de la période (midi -> midi) qui contient `moment`.
+
+    5 déc. 11h59 -> "2026-12-04" ; 5 déc. 12h00 -> "2026-12-05".
+    """
+    local = moment.astimezone(FUSEAU)
+    return (local - timedelta(hours=HEURE_RESET)).date().isoformat()
+
+
+def prochain_reset(moment: datetime) -> datetime:
+    """Prochain midi (heure de Paris) strictement après `moment`."""
+    local = moment.astimezone(FUSEAU)
+    reset = local.replace(hour=HEURE_RESET, minute=0, second=0, microsecond=0)
+    if local >= reset:
+        reset += timedelta(days=1)
+    return reset
+
+
+# ================================================================
 # DISCORD
 # ================================================================
 intents = discord.Intents.default()
@@ -90,125 +138,102 @@ intents.members = True
 intents.message_content = True
 intents.dm_messages = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+client = discord.Client(intents=intents)
 
-# Mémoire temporaire : user_id -> enigme choisie
-current_enigme: dict[int, str] = {}
+# Mémoire : qui a déjà utilisé sa tentative pendant la période en cours
+# (remise à zéro si le bot redémarre)
+deja_tente: set[int] = set()
+periode_courante: str = ""
+verrou = asyncio.Lock()  # évite deux messages envoyés exactement en même temps
 
-# ================================================================
-# OUTILS
-# ================================================================
-def normalize(text: str) -> str:
-    if not text:
-        return ""
-    t = unidecode(text).lower().strip()
-    return " ".join(t.split())
+AIDE = (
+    "🎄 **Comment jouer**\n"
+    "• Envoie-moi ici, en message privé, ce que tu vois sur l'image.\n"
+    "• Si tu es de la guilde, précise le nom de ton personnage.\n"
+    "• **1 seule réponse par période de 24 h** (de midi à midi) : réfléchis bien !\n"
+    "• Je te dirai seulement si c'est bon ou faux.\n"
+    "• Ne donne jamais ta réponse dans les salons publics."
+)
 
-# ================================================================
-# EVENTS
-# ================================================================
-@bot.event
+
+def rafraichir_periode() -> None:
+    """Vide la liste des tentatives quand une nouvelle période (midi) commence."""
+    global periode_courante
+    actuelle = periode_id(maintenant())
+    if actuelle != periode_courante:
+        periode_courante = actuelle
+        deja_tente.clear()
+        logger.info(f"Nouvelle période : {actuelle}")
+
+
+@client.event
 async def on_ready():
-    logger.info(f"{bot.user} connecté ✅")
-    logger.info(f"Énigmes actives : {', '.join(ENIGMES.keys())}")
+    logger.info(f"{client.user} connecté ✅")
+    rafraichir_periode()
+    if not client.get_guild(SERVER_ID):
+        logger.error("Serveur introuvable : vérifie SERVER_ID et que le bot est bien invité.")
 
-@bot.event
+
+@client.event
 async def on_message(message: discord.Message):
-    if message.author == bot.user:
+    # On ne traite QUE les messages privés des vrais utilisateurs
+    if message.author.bot or message.guild is not None:
         return
 
-    # On ne traite QUE les MP
-    if not isinstance(message.channel, discord.DMChannel):
-        await bot.process_commands(message)
+    texte = (message.content or "").strip()
+
+    if texte.lower().startswith(("!aide", "!regles", "!règles", "!help")):
+        await message.channel.send(AIDE)
         return
 
-    guild = bot.get_guild(SERVER_ID)
+    if not texte:
+        await message.channel.send("📝 Envoie ta réponse **en texte**. Tape `!aide` pour les règles.")
+        return
+
+    guild = client.get_guild(SERVER_ID)
     if not guild:
-        await message.channel.send("⚠️ Serveur introuvable.")
+        await message.channel.send("⚠️ Serveur introuvable, préviens un organisateur.")
         return
 
     member = guild.get_member(message.author.id)
-    if not member:
-        await message.channel.send("❌ Tu dois être membre du serveur.")
-        return
-
-    content = normalize(message.content)
-    logger.info(f"DM de {member}: {content!r}")
-
-    # ------------------------------------------------
-    # Étape 1 : choisir l’énigme
-    # ------------------------------------------------
-    if content.startswith("!enigme"):
-        parts = content.split()
-        if len(parts) != 2:
-            await message.channel.send("❓ Utilisation : `!enigme <1-24>`")
+    if member is None:
+        try:
+            member = await guild.fetch_member(message.author.id)
+        except discord.NotFound:
+            await message.channel.send("❌ Tu dois être membre du serveur pour participer.")
+            return
+        except discord.HTTPException:
+            await message.channel.send("⚠️ Erreur Discord, réessaie dans un instant (ta tentative n'est pas comptée).")
             return
 
-        enigme_num = parts[1]
-        if enigme_num not in ENIGMES:
-            await message.channel.send("⚠️ Enigme invalide (1 à 24).")
+    # Une seule tentative par période : on vérifie et on enregistre d'un bloc
+    async with verrou:
+        rafraichir_periode()
+
+        if member.id in deja_tente:
+            prochain = int(prochain_reset(maintenant()).timestamp())
+            await message.channel.send(
+                f"⏳ Tu as déjà utilisé ta tentative. Prochaine possible <t:{prochain}:R> (à midi)."
+            )
             return
 
-        current_enigme[member.id] = enigme_num
-        await message.channel.send(
-            f"🔍 Tu réponds à l’énigme **{enigme_num}**. Envoie ta réponse."
-        )
-        return
+        correct = reponse_correcte(texte)
+        deja_tente.add(member.id)  # la tentative est comptée tout de suite
 
-    # ------------------------------------------------
-    # Étape 2 : répondre
-    # ------------------------------------------------
-    enigme_en_cours = current_enigme.get(member.id)
-    if not enigme_en_cours:
-        await message.channel.send("❗ D’abord : `!enigme <numéro>`")
-        return
+    # Visible dans les logs Render (pour repérer les noms de personnages)
+    logger.info(f"Tentative de {member} ({member.id}) : {'OK' if correct else 'faux'} — {texte!r}")
 
-    bonne_reponse, role_id = ENIGMES[enigme_en_cours]
-    if normalize(content) != normalize(bonne_reponse):
-        await message.channel.send("❌ Mauvaise réponse.")
-        return
+    await message.channel.send("Bonne réponse" if correct else "Mauvaise réponse")
 
-    role = guild.get_role(role_id)
-    if not role:
-        await message.channel.send("⚠️ Rôle introuvable.")
-        return
-
-    if role in member.roles:
-        await message.channel.send("ℹ️ Rôle déjà obtenu.")
-        return
-
-    # ------------------------------------------------
-    # Succès
-    # ------------------------------------------------
-    try:
-        await member.add_roles(role, reason=f"Énigme {enigme_en_cours}")
-
-        await message.channel.send(
-            f"✅ Bravo {member.display_name} ! Rôle **{role.name}** attribué."
-        )
-
-        logger.info(f"{member} a résolu l’énigme {enigme_en_cours}")
-
-        # Log serveur (optionnel)
-        if LOG_CHANNEL_ID:
-            log_channel = guild.get_channel(LOG_CHANNEL_ID)
-            if log_channel:
-                await log_channel.send(
-                    f"🧩 {member.mention} a résolu l’énigme {enigme_en_cours} "
-                    f"→ **{role.name}**"
-                )
-
-        current_enigme.pop(member.id, None)
-
-    except discord.Forbidden:
-        await message.channel.send("⚠️ Permissions insuffisantes.")
-    except discord.HTTPException as e:
-        logger.error(e)
-        await message.channel.send("⚠️ Erreur Discord.")
-
-    await bot.process_commands(message)
 
 # ================================================================
 # DÉMARRAGE
 # ================================================================
-bot.run(TOKEN, log_handler=None)
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("Variable DISCORD_TOKEN manquante.")
+    if not REPONSES:
+        raise SystemExit("Variable REPONSES manquante (ex : grenouille; une grenouille).")
+
+    start_web()  # mini serveur web pour Render
+    client.run(TOKEN, log_handler=None)
