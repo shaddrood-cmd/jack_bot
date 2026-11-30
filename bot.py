@@ -14,8 +14,6 @@
 #   REPONSES       réponses acceptées, séparées par ";"  ex : grenouille; une grenouille
 #   MAX_MOTS       (optionnel) nb max de mots par message, 20 par défaut
 #   LOG_CHANNEL_ID (optionnel) ID du salon où le bot copie TOUTES les réponses
-#   PING_IDS       (optionnel) ID des personnes à pinger quand quelqu'un trouve
-#                  (ex : l'ID de Shad et celui de Kymz, séparés par une virgule)
 #   ADMIN_IDS      (optionnel) ID Discord des organisateurs autorisés à utiliser
 #                  la commande secrète !sudoshad (plusieurs : séparés par des virgules)
 # ================================================================
@@ -58,7 +56,6 @@ def lire_ids(nom: str) -> list[int]:
 
 
 ADMIN_IDS = set(lire_ids("ADMIN_IDS"))
-PING_IDS = lire_ids("PING_IDS")
 
 FUSEAU = ZoneInfo("Europe/Paris")
 HEURE_RESET = 12  # chaque jour à 12h, tout le monde peut rejouer
@@ -233,7 +230,7 @@ STYLE_LOG = {
 async def envoyer_log(guild: discord.Guild, member: discord.Member, texte: str, statut: str) -> None:
     """Copie la réponse dans le salon de log : heure, pseudo, réponse.
 
-    Si la réponse est bonne, ping des personnes de PING_IDS.
+    Une bonne réponse est affichée en vert pour la repérer facilement.
     """
     if not LOG_CHANNEL_ID:
         return
@@ -253,14 +250,8 @@ async def envoyer_log(guild: discord.Guild, member: discord.Member, texte: str, 
     embed.add_field(name="👤 Pseudo", value=f"{pseudo} ({member.mention})", inline=True)
     embed.add_field(name="💬 Réponse", value=reponse, inline=False)
 
-    contenu = None
-    mentions = discord.AllowedMentions.none()
-    if statut == BONNE and PING_IDS:
-        contenu = " ".join(f"<@{i}>" for i in PING_IDS) + " 🎉 **Quelqu'un a trouvé la bonne réponse !**"
-        mentions = discord.AllowedMentions(users=[discord.Object(id=i) for i in PING_IDS])
-
     try:
-        await canal.send(content=contenu, embed=embed, allowed_mentions=mentions)
+        await canal.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as e:  # inclut Forbidden
         logger.error(f"Impossible d'écrire dans le salon de log : {e}")
 
