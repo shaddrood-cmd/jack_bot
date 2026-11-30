@@ -12,7 +12,7 @@
 #   !etoile joueur <pseudo>    toutes les propositions d'un joueur
 #   !etoile reset <pseudo>     efface l'historique d'un joueur (et lui rend sa tentative)
 #   !etoile reset tout         efface TOUT l'historique (après confirmation)
-#   !sudoshad                  remet les compteurs d'essais à zéro (tests)
+#   !resettimer <pseudo>       remet à zéro le timer d'UN joueur (il peut rejouer, historique gardé)
 #
 #  Variables d'environnement (Render → Environment) :
 #   DISCORD_TOKEN    le token du bot
@@ -190,7 +190,8 @@ MENU_ADMIN = (
     "• `!etoile joueur <pseudo ou identifiant>` → toutes les propositions d'un joueur\n"
     "• `!etoile reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
     "• `!etoile reset tout` → efface TOUT l'historique des joueurs\n"
-    "• `!sudoshad` → remet les essais à zéro (pour tes tests), sans toucher à l'historique"
+    "• `!resettimer <pseudo ou identifiant>` → remet à zéro le timer d'un joueur seulement "
+    "(il peut rejouer tout de suite, son historique est gardé)"
 )
 
 INVITE_REPONSE = (
@@ -312,6 +313,9 @@ def lire_embed(embed):
     m = re.fullmatch(r"reset · (\d+)", pied)
     if m:
         return "reset", int(m.group(1))
+    m = re.fullmatch(r"timer (\d+) · (\d+)", pied)
+    if m:
+        return "timer_joueur", (int(m.group(1)), int(m.group(2)))
     if re.fullmatch(r"purge · \d+", pied):
         return "purge_tout", None
     m = re.fullmatch(r"purge (\d+) · \d+", pied)
@@ -365,6 +369,11 @@ async def restaurer_historique(guild: discord.Guild) -> None:
             if genre == "reset":
                 if periode_de(valeur) == periode_courante:
                     deja_tente.clear()
+                continue
+            if genre == "timer_joueur":
+                uid_t, ts_t = valeur
+                if periode_de(ts_t) == periode_courante:
+                    deja_tente.discard(uid_t)
                 continue
             if genre == "purge_tout":
                 historique.clear()
@@ -528,6 +537,37 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
     await envoyer_marqueur(guild, f"🧹 Historique effacé : {nom}", auteur, f"purge {uid} · {ts}", f"{nb} propositions")
 
 
+async def cmd_timer(channel, guild, auteur, requete: str) -> None:
+    """Remet à zéro le timer d'un seul joueur (son historique n'est pas touché)."""
+    if not requete:
+        await channel.send("Utilisation : `!resettimer <pseudo ou identifiant>`")
+        return
+    trouves = chercher_joueurs(requete)
+    if not trouves:
+        await channel.send("Aucun joueur trouvé (voir `!etoile joueurs`).")
+        return
+    connus = joueurs_connus()
+    if len(trouves) > 1:
+        lignes = [f"• {connus[u]['nom']} (@{connus[u]['user']}) — `{u}`" for u in trouves[:20]]
+        await envoyer_long(channel, lignes, "Plusieurs joueurs correspondent, précise avec l'identifiant :")
+        return
+
+    uid = trouves[0]
+    nom = connus[uid]["nom"]
+    async with verrou:
+        rafraichir_periode()
+        avait_timer = uid in deja_tente
+        deja_tente.discard(uid)
+        attend_reponse.discard(uid)
+    if not avait_timer:
+        await channel.send(f"ℹ️ **{nom}** n'avait pas de timer en cours : il peut déjà jouer.")
+        return
+    logger.info(f"Timer de {nom} ({uid}) réinitialisé par {auteur}")
+    await channel.send(f"⏱️ Timer de **{nom}** réinitialisé : il peut rejouer tout de suite (son historique est gardé).")
+    await envoyer_marqueur(guild, f"⏱️ Timer réinitialisé : {nom}", auteur,
+                           f"timer {uid} · {int(maintenant().timestamp())}")
+
+
 async def commande_etoile(channel, arguments: str, guild=None, auteur=None) -> None:
     sous, _, reste = arguments.partition(" ")
     sous = " ".join(mots(sous))
@@ -633,14 +673,8 @@ async def on_message(message: discord.Message):
         attend_reponse.discard(uid)  # toute commande annule une réponse en attente
 
     # ---------- commandes admin ----------
-    if est_admin and commande == "!sudoshad":
-        async with verrou:
-            deja_tente.clear()
-            attend_reponse.clear()
-        logger.info(f"Période réinitialisée par {message.author} ({uid})")
-        await message.channel.send("🔧 Période réinitialisée : tout le monde peut rejouer.")
-        await envoyer_marqueur(client.get_guild(SERVER_ID), "🔧 Période réinitialisée", message.author,
-                               f"reset · {int(maintenant().timestamp())}")
+    if est_admin and commande in ("!resettimer", "!sudoshad"):  # !sudoshad = ancien nom, gardé comme raccourci
+        await cmd_timer(message.channel, client.get_guild(SERVER_ID), message.author, arguments)
         return
 
     if commande == "!admin":
