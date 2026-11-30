@@ -243,11 +243,14 @@ async def envoyer_log(guild: discord.Guild, member: discord.Member, texte: str, 
     # le texte du joueur est neutralisé : pas de ping ni de mise en forme
     reponse = discord.utils.escape_markdown(discord.utils.escape_mentions(texte))[:1000] or "(vide)"
     pseudo = discord.utils.escape_markdown(member.display_name)
+    role = member.top_role  # le rôle le plus haut = le grade affiché sur le serveur
+    grade = "Aucun grade" if role.is_default() else discord.utils.escape_markdown(role.name)
     quand = maintenant()
 
     embed = discord.Embed(title=titre, color=couleur)
     embed.add_field(name="🕐 Heure", value=quand.strftime("%d/%m/%Y à %H:%M:%S"), inline=True)
     embed.add_field(name="👤 Pseudo", value=f"{pseudo} ({member.mention})", inline=True)
+    embed.add_field(name="🎖️ Grade", value=grade, inline=True)
     embed.add_field(name="💬 Réponse", value=reponse, inline=False)
 
     try:
