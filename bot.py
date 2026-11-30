@@ -10,6 +10,8 @@
 #   !admin                     affiche le menu des commandes admin
 #   !etoile joueurs            liste des joueurs, essais, trouvé ou non
 #   !etoile joueur <pseudo>    toutes les propositions d'un joueur
+#   !etoile reset <pseudo>     efface l'historique d'un joueur (et lui rend sa tentative)
+#   !etoile reset tout         efface TOUT l'historique (après confirmation)
 #   !sudoshad                  remet les compteurs d'essais à zéro (tests)
 #
 #  Variables d'environnement (Render → Environment) :
@@ -186,7 +188,9 @@ MENU_ADMIN = (
     "🔒 **Menu admin**\n"
     "• `!etoile joueurs` → la liste des joueurs (guilde ou non, essais, trouvé ou non, dernier essai)\n"
     "• `!etoile joueur <pseudo ou identifiant>` → toutes les propositions d'un joueur\n"
-    "• `!sudoshad` → remet les essais à zéro (pour tes tests)"
+    "• `!etoile reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
+    "• `!etoile reset tout` → efface TOUT l'historique des joueurs\n"
+    "• `!sudoshad` → remet les essais à zéro (pour tes tests), sans toucher à l'historique"
 )
 
 INVITE_REPONSE = (
@@ -281,15 +285,21 @@ async def envoyer_log(guild: discord.Guild, member: discord.Member, entree: dict
         logger.error(f"Impossible d'écrire dans le salon de log : {e}")
 
 
-async def envoyer_log_reset(guild: discord.Guild, auteur) -> None:
-    if not LOG_CHANNEL_ID:
+async def envoyer_marqueur(guild: discord.Guild, titre: str, auteur, pied: str, detail: str = "") -> None:
+    """Écrit dans le salon de log un événement d'administration (reset, effacement...).
+
+    Au redémarrage, le bot relit ces marqueurs pour ne pas "ressusciter" ce qui a été effacé.
+    """
+    if not LOG_CHANNEL_ID or guild is None:
         return
     canal = guild.get_channel(LOG_CHANNEL_ID)
     if canal is None:
         return
-    embed = discord.Embed(title="🔧 Période réinitialisée", color=discord.Color.light_grey())
-    embed.add_field(name="Par", value=_echapper(auteur.display_name if hasattr(auteur, "display_name") else str(auteur)))
-    embed.set_footer(text=f"reset · {int(maintenant().timestamp())}")
+    embed = discord.Embed(title=titre, color=discord.Color.light_grey())
+    embed.add_field(name="Par", value=_echapper(getattr(auteur, "display_name", str(auteur))))
+    if detail:
+        embed.add_field(name="Détail", value=_echapper(detail)[:500])
+    embed.set_footer(text=pied)
     try:
         await canal.send(embed=embed, allowed_mentions=AUCUN_PING)
     except discord.HTTPException as e:
@@ -302,6 +312,11 @@ def lire_embed(embed):
     m = re.fullmatch(r"reset · (\d+)", pied)
     if m:
         return "reset", int(m.group(1))
+    if re.fullmatch(r"purge · \d+", pied):
+        return "purge_tout", None
+    m = re.fullmatch(r"purge (\d+) · \d+", pied)
+    if m:
+        return "purge_joueur", int(m.group(1))
     m = re.fullmatch(r"id (\d+) · (\d+)", pied)
     if not m:
         return None
@@ -350,6 +365,14 @@ async def restaurer_historique(guild: discord.Guild) -> None:
             if genre == "reset":
                 if periode_de(valeur) == periode_courante:
                     deja_tente.clear()
+                continue
+            if genre == "purge_tout":
+                historique.clear()
+                deja_tente.clear()
+                continue
+            if genre == "purge_joueur":
+                historique[:] = [e for e in historique if e["uid"] != valeur]
+                deja_tente.discard(valeur)
                 continue
             historique.append(valeur)
             if valeur["statut"] != REFUSEE and periode_de(valeur["ts"]) == periode_courante:
@@ -463,13 +486,57 @@ async def cmd_joueur(channel, requete: str) -> None:
     await envoyer_long(channel, lignes, entete)
 
 
-async def commande_etoile(channel, arguments: str) -> None:
+async def cmd_reset(channel, guild, auteur, requete: str) -> None:
+    if not requete:
+        await channel.send(
+            "Utilisation :\n• `!etoile reset <pseudo ou identifiant>` → efface un joueur\n"
+            "• `!etoile reset tout` → efface tout l'historique"
+        )
+        return
+    ts = int(maintenant().timestamp())
+
+    if " ".join(mots(requete)) == "tout":
+        async with verrou:
+            nb, nj = len(historique), len(joueurs_connus())
+            historique.clear()
+            deja_tente.clear()
+            attend_reponse.clear()
+        logger.info(f"Historique entièrement effacé par {auteur} ({nb} propositions)")
+        await channel.send(f"🧹 Historique effacé : {nb} propositions de {nj} joueurs. Tout le monde peut rejouer.")
+        await envoyer_marqueur(guild, "🧹 Historique entièrement effacé", auteur, f"purge · {ts}", f"{nb} propositions, {nj} joueurs")
+        return
+
+    trouves = chercher_joueurs(requete)
+    if not trouves:
+        await channel.send("Aucun joueur trouvé (voir `!etoile joueurs`).")
+        return
+    connus = joueurs_connus()
+    if len(trouves) > 1:
+        lignes = [f"• {connus[u]['nom']} (@{connus[u]['user']}) — `{u}`" for u in trouves[:20]]
+        await envoyer_long(channel, lignes, "Plusieurs joueurs correspondent, précise avec l'identifiant :")
+        return
+
+    uid = trouves[0]
+    nom = connus[uid]["nom"]
+    async with verrou:
+        nb = sum(1 for e in historique if e["uid"] == uid)
+        historique[:] = [e for e in historique if e["uid"] != uid]
+        deja_tente.discard(uid)
+        attend_reponse.discard(uid)
+    logger.info(f"Historique de {nom} ({uid}) effacé par {auteur} ({nb} propositions)")
+    await channel.send(f"🧹 Historique de **{nom}** effacé ({nb} propositions). Il peut rejouer tout de suite.")
+    await envoyer_marqueur(guild, f"🧹 Historique effacé : {nom}", auteur, f"purge {uid} · {ts}", f"{nb} propositions")
+
+
+async def commande_etoile(channel, arguments: str, guild=None, auteur=None) -> None:
     sous, _, reste = arguments.partition(" ")
     sous = " ".join(mots(sous))
     if sous == "joueurs":
         await cmd_joueurs(channel)
     elif sous == "joueur":
         await cmd_joueur(channel, reste.strip())
+    elif sous == "reset":
+        await cmd_reset(channel, guild, auteur, reste.strip())
     else:
         await channel.send(MENU_ADMIN.strip())
 
@@ -572,9 +639,8 @@ async def on_message(message: discord.Message):
             attend_reponse.clear()
         logger.info(f"Période réinitialisée par {message.author} ({uid})")
         await message.channel.send("🔧 Période réinitialisée : tout le monde peut rejouer.")
-        guild = client.get_guild(SERVER_ID)
-        if guild:
-            await envoyer_log_reset(guild, message.author)
+        await envoyer_marqueur(client.get_guild(SERVER_ID), "🔧 Période réinitialisée", message.author,
+                               f"reset · {int(maintenant().timestamp())}")
         return
 
     if commande == "!admin":
@@ -582,7 +648,7 @@ async def on_message(message: discord.Message):
         return
 
     if est_admin and commande == "!etoile":
-        await commande_etoile(message.channel, arguments)
+        await commande_etoile(message.channel, arguments, client.get_guild(SERVER_ID), message.author)
         return
 
     # ---------- !réponse ----------
