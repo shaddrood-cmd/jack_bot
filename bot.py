@@ -13,6 +13,9 @@
 #   SERVER_ID      l'ID du serveur de la guilde
 #   REPONSES       réponses acceptées, séparées par ";"  ex : grenouille; une grenouille
 #   MAX_MOTS       (optionnel) nb max de mots par message, 20 par défaut
+#   LOG_CHANNEL_ID (optionnel) ID du salon où le bot copie TOUTES les réponses
+#   PING_IDS       (optionnel) ID des personnes à pinger quand quelqu'un trouve
+#                  (ex : l'ID de Shad et celui de Kymz, séparés par une virgule)
 #   ADMIN_IDS      (optionnel) ID Discord des organisateurs autorisés à utiliser
 #                  la commande secrète !sudoshad (plusieurs : séparés par des virgules)
 # ================================================================
@@ -45,7 +48,17 @@ except Exception:
 TOKEN = os.environ.get("DISCORD_TOKEN")
 SERVER_ID = int(os.environ.get("SERVER_ID", "0"))
 MAX_MOTS = int(os.environ.get("MAX_MOTS", "20"))
-ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "0") or 0)  # 0 = pas de salon de log
+
+
+def lire_ids(nom: str) -> list[int]:
+    """'123, 456' -> [123, 456] (variable d'environnement `nom`)."""
+    brut = os.environ.get(nom, "").replace(" ", "")
+    return [int(x) for x in brut.split(",") if x.isdigit()]
+
+
+ADMIN_IDS = set(lire_ids("ADMIN_IDS"))
+PING_IDS = lire_ids("PING_IDS")
 
 FUSEAU = ZoneInfo("Europe/Paris")
 HEURE_RESET = 12  # chaque jour à 12h, tout le monde peut rejouer
@@ -209,25 +222,77 @@ async def trouver_membre(message: discord.Message):
     return None
 
 
+BONNE, MAUVAISE, REFUSEE = "bonne", "mauvaise", "refusee"
+STYLE_LOG = {
+    BONNE: (discord.Color.green(), "✅ BONNE RÉPONSE"),
+    MAUVAISE: (discord.Color.red(), "❌ Mauvaise réponse"),
+    REFUSEE: (discord.Color.light_grey(), "⏳ Réponse refusée (déjà tenté sur cette période)"),
+}
+
+
+async def envoyer_log(guild: discord.Guild, member: discord.Member, texte: str, statut: str) -> None:
+    """Copie la réponse dans le salon de log : heure, pseudo, réponse.
+
+    Si la réponse est bonne, ping des personnes de PING_IDS.
+    """
+    if not LOG_CHANNEL_ID:
+        return
+    canal = guild.get_channel(LOG_CHANNEL_ID)
+    if canal is None:
+        logger.warning("Salon de log introuvable (LOG_CHANNEL_ID).")
+        return
+
+    couleur, titre = STYLE_LOG[statut]
+    # le texte du joueur est neutralisé : pas de ping ni de mise en forme
+    reponse = discord.utils.escape_markdown(discord.utils.escape_mentions(texte))[:1000] or "(vide)"
+    pseudo = discord.utils.escape_markdown(member.display_name)
+    quand = maintenant()
+
+    embed = discord.Embed(title=titre, color=couleur)
+    embed.add_field(name="🕐 Heure", value=quand.strftime("%d/%m/%Y à %H:%M:%S"), inline=True)
+    embed.add_field(name="👤 Pseudo", value=f"{pseudo} ({member.mention})", inline=True)
+    embed.add_field(name="💬 Réponse", value=reponse, inline=False)
+
+    contenu = None
+    mentions = discord.AllowedMentions.none()
+    if statut == BONNE and PING_IDS:
+        contenu = " ".join(f"<@{i}>" for i in PING_IDS) + " 🎉 **Quelqu'un a trouvé la bonne réponse !**"
+        mentions = discord.AllowedMentions(users=[discord.Object(id=i) for i in PING_IDS])
+
+    try:
+        await canal.send(content=contenu, embed=embed, allowed_mentions=mentions)
+    except discord.HTTPException as e:  # inclut Forbidden
+        logger.error(f"Impossible d'écrire dans le salon de log : {e}")
+
+
 async def tenter_reponse(message: discord.Message, texte: str) -> None:
     """Enregistre la tentative du joueur et répond Bonne / Mauvaise réponse."""
     member = await trouver_membre(message)
     if member is None:
         return
+    guild = member.guild
 
     # Une seule tentative par période : on vérifie et on enregistre d'un bloc
     async with verrou:
         rafraichir_periode()
         if member.id in deja_tente:
-            await message.channel.send(message_deja_tente())
-            return
-        correct = reponse_correcte(texte)
-        deja_tente.add(member.id)  # la tentative est comptée tout de suite
+            refusee = True
+        else:
+            refusee = False
+            correct = reponse_correcte(texte)
+            deja_tente.add(member.id)  # la tentative est comptée tout de suite
 
-    # Visible dans les logs Render (pour repérer les noms de personnages)
+    if refusee:
+        logger.info(f"Tentative refusée de {member} ({member.id}) : {texte!r}")
+        await message.channel.send(message_deja_tente())
+        await envoyer_log(guild, member, texte, REFUSEE)
+        return
+
+    # Visible aussi dans les logs Render
     logger.info(f"Tentative de {member} ({member.id}) : {'OK' if correct else 'faux'} — {texte!r}")
 
     await message.channel.send("Bonne réponse" if correct else "Mauvaise réponse")
+    await envoyer_log(guild, member, texte, BONNE if correct else MAUVAISE)
 
 
 @client.event
@@ -260,16 +325,17 @@ async def on_message(message: discord.Message):
     # ---------- !réponse ----------
     if commande == "!reponse":
         attend_reponse.discard(uid)
-        async with verrou:
-            rafraichir_periode()
-            if uid in deja_tente:
-                await message.channel.send(message_deja_tente())
-                return
         if arguments:                       # "!réponse grenouille" en un seul message
             await tenter_reponse(message, arguments)
-        else:                               # "!réponse" seul : on attend le message suivant
-            attend_reponse.add(uid)
-            await message.channel.send(INVITE_REPONSE)
+            return
+        async with verrou:                  # "!réponse" seul : on attend le message suivant
+            rafraichir_periode()
+            deja = uid in deja_tente
+        if deja:
+            await message.channel.send(message_deja_tente())
+            return
+        attend_reponse.add(uid)
+        await message.channel.send(INVITE_REPONSE)
         return
 
     # ---------- commandes pas encore actives ----------
