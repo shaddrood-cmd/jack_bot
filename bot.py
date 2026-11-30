@@ -13,6 +13,8 @@
 #   SERVER_ID      l'ID du serveur de la guilde
 #   REPONSES       réponses acceptées, séparées par ";"  ex : grenouille; une grenouille
 #   MAX_MOTS       (optionnel) nb max de mots par message, 20 par défaut
+#   ADMIN_IDS      (optionnel) ID Discord des organisateurs autorisés à utiliser
+#                  la commande secrète !sudoshad (plusieurs : séparés par des virgules)
 # ================================================================
 
 import asyncio
@@ -43,6 +45,7 @@ except Exception:
 TOKEN = os.environ.get("DISCORD_TOKEN")
 SERVER_ID = int(os.environ.get("SERVER_ID", "0"))
 MAX_MOTS = int(os.environ.get("MAX_MOTS", "20"))
+ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 
 FUSEAU = ZoneInfo("Europe/Paris")
 HEURE_RESET = 12  # chaque jour à 12h, tout le monde peut rejouer
@@ -244,6 +247,15 @@ async def on_message(message: discord.Message):
     uid = message.author.id
     texte = (message.content or "").strip()
     commande, arguments = lire_commande(texte)
+
+    # ---------- !sudoshad : commande secrète (pas dans le menu), réservée aux ADMIN_IDS ----------
+    if commande == "!sudoshad" and uid in ADMIN_IDS:
+        async with verrou:
+            deja_tente.clear()
+            attend_reponse.clear()
+        logger.info(f"Période réinitialisée par {message.author} ({uid})")
+        await message.channel.send("🔧 Période réinitialisée : tout le monde peut rejouer.")
+        return
 
     # ---------- !réponse ----------
     if commande == "!reponse":
