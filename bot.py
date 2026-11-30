@@ -176,10 +176,11 @@ pret = asyncio.Event()         # levé quand la mémoire a été relue au démar
 # ---------- Textes ----------
 MENU = (
     "👋 Salut ! Je ne comprends que certaines commandes. Choisis-en une :\n"
-    "• `!réponse` → donner ta réponse\n"
-    "• `!commande2` → bientôt disponible\n"
-    "• `!commande3` → bientôt disponible"
+    "• `!réponse` → pour donner ta réponse (1 seule par période de 24 h, de midi à midi)\n"
+    "• `!admin` → menu réservé aux admins (organisateurs de l'événement)"
 )
+
+REFUS_ADMIN = "🔒 Cette commande est réservée aux admins."
 
 MENU_ADMIN = (
     "🔒 **Menu admin**\n"
@@ -193,8 +194,6 @@ INVITE_REPONSE = (
     "et le nom de ton personnage si tu es de la guilde.\n"
     "⚠️ **1 seule réponse par période de 24 h** (de midi à midi) : réfléchis bien !"
 )
-
-BIENTOT = "🚧 Cette commande n'est pas encore disponible."
 
 
 def rafraichir_periode() -> None:
@@ -578,8 +577,8 @@ async def on_message(message: discord.Message):
             await envoyer_log_reset(guild, message.author)
         return
 
-    if est_admin and commande == "!admin":
-        await message.channel.send(MENU_ADMIN)
+    if commande == "!admin":
+        await message.channel.send(MENU_ADMIN if est_admin else REFUS_ADMIN)
         return
 
     if est_admin and commande == "!etoile":
@@ -599,11 +598,6 @@ async def on_message(message: discord.Message):
             return
         attend_reponse.add(uid)
         await message.channel.send(INVITE_REPONSE)
-        return
-
-    # ---------- commandes pas encore actives ----------
-    if commande in ("!commande2", "!commande3"):
-        await message.channel.send(BIENTOT)
         return
 
     # ---------- autre commande inconnue (ou commande admin d'un non-admin) ----------
