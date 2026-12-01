@@ -3,7 +3,7 @@
 #  Hébergement : Render
 #
 #  JOUEURS (en message privé au bot) :
-#   !réponse  → donner sa réponse (1 seule par période de 24 h, de midi à midi)
+#   !réponse  → donner sa réponse (MAX_ESSAIS par période de 24 h, de midi à midi ; 2 par défaut)
 #   Le bot répond seulement "Bonne réponse" ou "Mauvaise réponse".
 #
 #  ADMINS (ID dans ADMIN_IDS), en message privé aussi :
@@ -22,6 +22,7 @@
 #                    de MÉMOIRE (il relit ce salon à chaque démarrage)
 #   ADMIN_IDS        ID Discord des admins, séparés par des virgules
 #   GUILDE_ROLE_IDS  (optionnel) ID du/des rôles qui veulent dire "membre de la guilde"
+#   MAX_ESSAIS       (optionnel) nb de réponses par joueur et par période de 24 h, 2 par défaut
 #   MAX_MOTS         (optionnel) nb max de mots par message, 20 par défaut
 # ================================================================
 
@@ -65,6 +66,7 @@ TOKEN = os.environ.get("DISCORD_TOKEN")
 SERVER_ID = int(os.environ.get("SERVER_ID", "0"))
 LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "0") or 0)  # 0 = pas de salon de log
 MAX_MOTS = int(os.environ.get("MAX_MOTS", "20"))
+MAX_ESSAIS = max(1, int(os.environ.get("MAX_ESSAIS", "2") or 2))
 ADMIN_IDS = set(lire_ids("ADMIN_IDS"))
 GUILDE_ROLE_IDS = set(lire_ids("GUILDE_ROLE_IDS"))
 REPONSES = charger_reponses(os.environ.get("REPONSES", ""))
@@ -169,16 +171,20 @@ BONNE, MAUVAISE, REFUSEE = "bonne", "mauvaise", "refusee"
 # ---------- Mémoire ----------
 # Reconstruite au démarrage depuis le salon de log (si LOG_CHANNEL_ID est défini).
 historique: list[dict] = []    # toutes les propositions : ts, uid, nom, user, statut, texte
-deja_tente: set[int] = set()   # a déjà utilisé sa tentative pendant la période en cours
+essais: dict[int, int] = {}    # joueur -> nb d'essais déjà utilisés pendant la période en cours
 attend_reponse: set[int] = set()  # a tapé !réponse et doit envoyer sa réponse
 periode_courante: str = ""
 verrou = asyncio.Lock()        # évite deux messages envoyés exactement en même temps
 pret = asyncio.Event()         # levé quand la mémoire a été relue au démarrage
 
 # ---------- Textes ----------
+def libelle_quota() -> str:
+    return "1 seule réponse" if MAX_ESSAIS == 1 else f"{MAX_ESSAIS} réponses maximum"
+
+
 MENU = (
     "👋 Salut ! Je ne comprends que certaines commandes. Choisis-en une :\n"
-    "• `!réponse` → pour donner ta réponse (1 seule par période de 24 h, de midi à midi)\n"
+    f"• `!réponse` → pour donner ta réponse ({libelle_quota()} par période de 24 h, de midi à midi)\n"
     "• `!admin` → menu réservé aux admins (organisateurs de l'événement)"
 )
 
@@ -191,13 +197,13 @@ MENU_ADMIN = (
     "• `!etoile reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
     "• `!etoile reset tout` → efface TOUT l'historique des joueurs\n"
     "• `!resettimer <pseudo ou identifiant>` → remet à zéro le timer d'un joueur seulement "
-    "(il peut rejouer tout de suite, son historique est gardé)"
+    "(il retrouve tous ses essais, son historique est gardé)"
 )
 
 INVITE_REPONSE = (
     "✍️ Envoie maintenant ta réponse dans ton prochain message : ce que tu vois sur l'image, "
     "et le nom de ton personnage si tu es de la guilde.\n"
-    "⚠️ **1 seule réponse par période de 24 h** (de midi à midi) : réfléchis bien !"
+    f"⚠️ **{libelle_quota().capitalize()} par période de 24 h** (de midi à midi) : réfléchis bien !"
 )
 
 
@@ -207,7 +213,7 @@ def rafraichir_periode() -> None:
     actuelle = periode_id(maintenant())
     if actuelle != periode_courante:
         periode_courante = actuelle
-        deja_tente.clear()
+        essais.clear()
         logger.info(f"Nouvelle période : {actuelle}")
 
 
@@ -223,7 +229,8 @@ def lire_commande(texte: str) -> tuple[str, str]:
 
 def message_deja_tente() -> str:
     prochain = int(prochain_reset(maintenant()).timestamp())
-    return f"⏳ Tu as déjà utilisé ta tentative. Prochaine possible <t:{prochain}:R> (à midi)."
+    quota = "ta tentative" if MAX_ESSAIS == 1 else f"tes {MAX_ESSAIS} tentatives"
+    return f"⏳ Tu as déjà utilisé {quota}. Prochaine possible <t:{prochain}:R> (à midi)."
 
 
 def est_guilde(member: discord.Member):
@@ -245,7 +252,7 @@ def guilde_de(guild, uid: int) -> str:
 STYLE_LOG = {
     BONNE: (discord.Color.green(), "✅ BONNE RÉPONSE"),
     MAUVAISE: (discord.Color.red(), "❌ Mauvaise réponse"),
-    REFUSEE: (discord.Color.light_grey(), "⏳ Réponse refusée (déjà tenté sur cette période)"),
+    REFUSEE: (discord.Color.light_grey(), "⏳ Réponse refusée (quota d'essais atteint sur cette période)"),
 }
 TEXTE_GUILDE = {True: "Guilde", False: "Hors guilde", None: "?"}
 CHAMP_HEURE, CHAMP_PSEUDO, CHAMP_GRADE = "🕐 Heure", "👤 Pseudo", "🎖️ Grade"
@@ -360,7 +367,7 @@ async def restaurer_historique(guild: discord.Guild) -> None:
         return
 
     historique.clear()
-    deja_tente.clear()
+    essais.clear()
     try:
         async for msg in canal.history(limit=None, oldest_first=True):
             if msg.author != client.user or not msg.embeds:
@@ -371,30 +378,30 @@ async def restaurer_historique(guild: discord.Guild) -> None:
             genre, valeur = lu
             if genre == "reset":
                 if periode_de(valeur) == periode_courante:
-                    deja_tente.clear()
+                    essais.clear()
                 continue
             if genre == "timer_joueur":
                 uid_t, ts_t = valeur
                 if periode_de(ts_t) == periode_courante:
-                    deja_tente.discard(uid_t)
+                    essais.pop(uid_t, None)
                 continue
             if genre == "purge_tout":
                 historique.clear()
-                deja_tente.clear()
+                essais.clear()
                 continue
             if genre == "purge_joueur":
                 historique[:] = [e for e in historique if e["uid"] != valeur]
-                deja_tente.discard(valeur)
+                essais.pop(valeur, None)
                 continue
             historique.append(valeur)
             if valeur["statut"] != REFUSEE and periode_de(valeur["ts"]) == periode_courante:
-                deja_tente.add(valeur["uid"])
+                essais[valeur["uid"]] = essais.get(valeur["uid"], 0) + 1
     except discord.Forbidden:
         logger.error("Le bot ne peut pas lire l'historique du salon de log (permission 'Voir les anciens messages').")
         return
     logger.info(
         f"Historique restauré : {len(historique)} propositions, "
-        f"{len(deja_tente)} joueurs ont déjà tenté sur la période en cours"
+        f"{len(essais)} joueurs ont déjà tenté sur la période en cours ({sum(essais.values())} essais utilisés)"
     )
 
 
@@ -410,7 +417,7 @@ def court(texte: str, n: int = 150) -> str:
     return texte if len(texte) <= n else texte[: n - 1] + "…"
 
 
-ETIQUETTE = {BONNE: "✅ bonne", MAUVAISE: "❌ fausse", REFUSEE: "⏳ refusée (2e essai)"}
+ETIQUETTE = {BONNE: "✅ bonne", MAUVAISE: "❌ fausse", REFUSEE: "⏳ refusée (quota atteint)"}
 
 
 async def envoyer_long(channel, lignes: list[str], entete: str = "") -> None:
@@ -511,7 +518,7 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
         async with verrou:
             nb, nj = len(historique), len(joueurs_connus())
             historique.clear()
-            deja_tente.clear()
+            essais.clear()
             attend_reponse.clear()
         logger.info(f"Historique entièrement effacé par {auteur} ({nb} propositions)")
         await channel.send(f"🧹 Historique effacé : {nb} propositions de {nj} joueurs. Tout le monde peut rejouer.")
@@ -533,7 +540,7 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
     async with verrou:
         nb = sum(1 for e in historique if e["uid"] == uid)
         historique[:] = [e for e in historique if e["uid"] != uid]
-        deja_tente.discard(uid)
+        essais.pop(uid, None)
         attend_reponse.discard(uid)
     logger.info(f"Historique de {nom} ({uid}) effacé par {auteur} ({nb} propositions)")
     await channel.send(f"🧹 Historique de **{nom}** effacé ({nb} propositions). Il peut rejouer tout de suite.")
@@ -559,14 +566,14 @@ async def cmd_timer(channel, guild, auteur, requete: str) -> None:
     nom = connus[uid]["nom"]
     async with verrou:
         rafraichir_periode()
-        avait_timer = uid in deja_tente
-        deja_tente.discard(uid)
+        avait_timer = essais.get(uid, 0) > 0
+        essais.pop(uid, None)
         attend_reponse.discard(uid)
     if not avait_timer:
         await channel.send(f"ℹ️ **{nom}** n'avait pas de timer en cours : il peut déjà jouer.")
         return
     logger.info(f"Timer de {nom} ({uid}) réinitialisé par {auteur}")
-    await channel.send(f"⏱️ Timer de **{nom}** réinitialisé : il peut rejouer tout de suite (son historique est gardé).")
+    await channel.send(f"⏱️ Timer de **{nom}** réinitialisé : il retrouve tous ses essais (son historique est gardé).")
     await envoyer_marqueur(guild, f"⏱️ Timer réinitialisé : {nom}", auteur,
                            f"timer {uid} · {int(maintenant().timestamp())}")
 
@@ -612,14 +619,14 @@ async def tenter_reponse(message: discord.Message, texte: str) -> None:
         return
     guild = member.guild
 
-    # Une seule tentative par période : on vérifie et on enregistre d'un bloc
+    # Nombre d essais limité par période : on vérifie et on enregistre d un bloc
     async with verrou:
         rafraichir_periode()
-        if member.id in deja_tente:
+        if essais.get(member.id, 0) >= MAX_ESSAIS:
             statut = REFUSEE
         else:
             statut = BONNE if reponse_correcte(texte) else MAUVAISE
-            deja_tente.add(member.id)  # la tentative est comptée tout de suite
+            essais[member.id] = essais.get(member.id, 0) + 1  # l'essai est compté tout de suite
         entree = {
             "ts": int(maintenant().timestamp()),
             "uid": member.id,
@@ -694,7 +701,7 @@ async def on_message(message: discord.Message):
             return
         async with verrou:                  # "!réponse" seul : on attend le message suivant
             rafraichir_periode()
-            deja = uid in deja_tente
+            deja = essais.get(uid, 0) >= MAX_ESSAIS
         if deja:
             await message.channel.send(message_deja_tente())
             return
