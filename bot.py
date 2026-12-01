@@ -201,8 +201,7 @@ MENU_ADMIN = (
 )
 
 INVITE_REPONSE = (
-    "✍️ Envoie maintenant ta réponse dans ton prochain message : ce que tu vois sur l'image, "
-    "et le nom de ton personnage si tu es de la guilde.\n"
+    "✍️ Envoie maintenant ta réponse dans ton prochain message : un seul mot est attendu" 
     f"⚠️ **{libelle_quota().capitalize()} par période de 24 h** (de midi à midi) : réfléchis bien !"
 )
 
