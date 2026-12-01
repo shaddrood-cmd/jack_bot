@@ -168,7 +168,7 @@ BONNE, MAUVAISE, REFUSEE = "bonne", "mauvaise", "refusee"
 
 # ---------- Mémoire ----------
 # Reconstruite au démarrage depuis le salon de log (si LOG_CHANNEL_ID est défini).
-historique: list[dict] = []    # toutes les propositions : ts, uid, nom, user, guilde, statut, texte
+historique: list[dict] = []    # toutes les propositions : ts, uid, nom, user, statut, texte
 deja_tente: set[int] = set()   # a déjà utilisé sa tentative pendant la période en cours
 attend_reponse: set[int] = set()  # a tapé !réponse et doit envoyer sa réponse
 periode_courante: str = ""
@@ -233,6 +233,12 @@ def est_guilde(member: discord.Member):
     return any(r.id in GUILDE_ROLE_IDS for r in member.roles)
 
 
+def guilde_de(guild, uid: int) -> str:
+    """'guilde' / 'hors guilde' / '?' d'après les rôles ACTUELS du joueur sur le serveur."""
+    membre = guild.get_member(uid) if guild else None
+    return TEXTE_GUILDE[est_guilde(membre) if membre else None].lower()
+
+
 # ================================================================
 # SALON DE LOG = journal + mémoire du bot
 # ================================================================
@@ -243,7 +249,7 @@ STYLE_LOG = {
 }
 TEXTE_GUILDE = {True: "Guilde", False: "Hors guilde", None: "?"}
 CHAMP_HEURE, CHAMP_PSEUDO, CHAMP_GRADE = "🕐 Heure", "👤 Pseudo", "🎖️ Grade"
-CHAMP_GUILDE, CHAMP_REPONSE = "🏰 Guilde", "💬 Réponse"
+CHAMP_REPONSE = "💬 Réponse"
 
 
 def _echapper(texte: str) -> str:
@@ -255,7 +261,7 @@ def _deseschapper(texte: str) -> str:
 
 
 async def envoyer_log(guild: discord.Guild, member: discord.Member, entree: dict) -> None:
-    """Copie la réponse dans le salon de log : heure, pseudo, grade, guilde, réponse."""
+    """Copie la réponse dans le salon de log : heure, pseudo, grade, réponse."""
     if not LOG_CHANNEL_ID:
         return
     canal = guild.get_channel(LOG_CHANNEL_ID)
@@ -276,7 +282,6 @@ async def envoyer_log(guild: discord.Guild, member: discord.Member, entree: dict
         inline=True,
     )
     embed.add_field(name=CHAMP_GRADE, value=grade, inline=True)
-    embed.add_field(name=CHAMP_GUILDE, value=TEXTE_GUILDE[entree["guilde"]], inline=True)
     embed.add_field(name=CHAMP_REPONSE, value=_echapper(entree["texte"])[:1000] or "(vide)", inline=False)
     embed.set_footer(text=f"id {entree['uid']} · {entree['ts']}")  # lu au redémarrage : ne pas modifier
 
@@ -329,13 +334,11 @@ def lire_embed(embed):
     statut = BONNE if titre.startswith("✅") else REFUSEE if titre.startswith("⏳") else MAUVAISE
     champs = {f.name: f.value for f in embed.fields}
     pseudo = re.fullmatch(r"(.*) \(@([^)]*)\) <@\d+>", champs.get(CHAMP_PSEUDO, ""), flags=re.S)
-    guilde = {"Guilde": True, "Hors guilde": False}.get(champs.get(CHAMP_GUILDE, ""))
     return "essai", {
         "ts": int(m.group(2)),
         "uid": int(m.group(1)),
         "nom": _deseschapper(pseudo.group(1)) if pseudo else "?",
         "user": pseudo.group(2) if pseudo else "?",
-        "guilde": guilde,
         "statut": statut,
         "texte": _deseschapper(champs.get(CHAMP_REPONSE, "")),
     }
@@ -423,11 +426,11 @@ async def envoyer_long(channel, lignes: list[str], entete: str = "") -> None:
 
 
 def joueurs_connus() -> dict[int, dict]:
-    """uid -> dernières infos connues (nom, user, guilde) + stats."""
+    """uid -> dernières infos connues (nom, user) + stats."""
     res: dict[int, dict] = {}
     for e in historique:
         j = res.setdefault(e["uid"], {"uid": e["uid"], "essais": 0, "trouve": False, "dernier": 0})
-        j.update(nom=e["nom"], user=e["user"], guilde=e["guilde"])
+        j.update(nom=e["nom"], user=e["user"])
         if e["statut"] != REFUSEE:
             j["essais"] += 1
         if e["statut"] == BONNE:
@@ -453,14 +456,14 @@ def chercher_joueurs(requete: str) -> list[int]:
     return [uid for uid, (nom, user) in noms.items() if q in nom or q in user]
 
 
-async def cmd_joueurs(channel) -> None:
+async def cmd_joueurs(channel, guild) -> None:
     connus = sorted(joueurs_connus().values(), key=lambda j: j["dernier"], reverse=True)
     if not connus:
         await channel.send("Aucun joueur pour l'instant.")
         return
     trouveurs = sum(1 for j in connus if j["trouve"])
     lignes = [
-        f"• **{court(j['nom'], 40)}** (@{j['user']}) — {TEXTE_GUILDE[j['guilde']].lower()} — "
+        f"• **{court(j['nom'], 40)}** (@{j['user']}) — {guilde_de(guild, j['uid'])} — "
         f"{j['essais']} essai{'s' if j['essais'] > 1 else ''} — "
         f"{'✅ a trouvé' if j['trouve'] else '❌ pas trouvé'} — dernier : {fmt_heure(j['dernier'])}"
         for j in connus
@@ -468,7 +471,7 @@ async def cmd_joueurs(channel) -> None:
     await envoyer_long(channel, lignes, f"👥 **{len(connus)} joueurs** dont {trouveurs} ont trouvé (du plus récent au plus ancien) :")
 
 
-async def cmd_joueur(channel, requete: str) -> None:
+async def cmd_joueur(channel, guild, requete: str) -> None:
     if not requete:
         await channel.send("Utilisation : `!etoile joueur <pseudo ou identifiant>`")
         return
@@ -489,7 +492,7 @@ async def cmd_joueur(channel, requete: str) -> None:
         for e in historique if e["uid"] == uid
     ]
     entete = (
-        f"👤 **{j['nom']}** (@{j['user']}) — {TEXTE_GUILDE[j['guilde']].lower()} — "
+        f"👤 **{j['nom']}** (@{j['user']}) — {guilde_de(guild, uid)} — "
         f"{'✅ a trouvé' if j['trouve'] else '❌ pas trouvé'} — {len(lignes)} proposition(s) :"
     )
     await envoyer_long(channel, lignes, entete)
@@ -572,9 +575,9 @@ async def commande_etoile(channel, arguments: str, guild=None, auteur=None) -> N
     sous, _, reste = arguments.partition(" ")
     sous = " ".join(mots(sous))
     if sous == "joueurs":
-        await cmd_joueurs(channel)
+        await cmd_joueurs(channel, guild)
     elif sous == "joueur":
-        await cmd_joueur(channel, reste.strip())
+        await cmd_joueur(channel, guild, reste.strip())
     elif sous == "reset":
         await cmd_reset(channel, guild, auteur, reste.strip())
     else:
@@ -622,7 +625,6 @@ async def tenter_reponse(message: discord.Message, texte: str) -> None:
             "uid": member.id,
             "nom": member.display_name,
             "user": member.name,
-            "guilde": est_guilde(member),
             "statut": statut,
             "texte": " ".join(texte.split())[:1000],
         }
