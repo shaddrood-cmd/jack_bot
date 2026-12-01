@@ -202,7 +202,7 @@ MENU_ADMIN = (
 
 INVITE_REPONSE = (
     "✍️ Envoie maintenant ta réponse dans ton prochain message : un seul mot est attendu" 
-    f"⚠️ **{libelle_quota().capitalize()} par période de 24 h** (de midi à midi) : réfléchis bien !"
+    f"\n⚠️ **{libelle_quota().capitalize()} par période de 24 h** (de midi à midi) : réfléchis bien !"
 )
 
 
