@@ -12,6 +12,7 @@
 #   !star <pseudo ou id>       toutes les propositions d'un joueur
 #   !star reset <pseudo ou id> efface l'historique d'un joueur (il peut rejouer)
 #   !star reset hist           efface TOUT l'historique des joueurs
+#   !star reset timer all      remet les timers de tout le monde à zéro (historique gardé)
 #   !add timer <pseudo ou id>  ajoute un essai supplémentaire à un joueur (période en cours)
 #   !add timer all             ajoute un essai supplémentaire à tout le monde (période en cours)
 #
@@ -199,6 +200,7 @@ MENU_ADMIN = (
     "• `!star <pseudo ou identifiant>` → toutes les propositions d'un joueur\n"
     "• `!star reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
     "• `!star reset hist` → efface TOUT l'historique des joueurs\n"
+    f"• `!star reset timer all` → remet les timers de tout le monde à zéro (chacun retrouve ses {MAX_ESSAIS} essais, l'historique est gardé)\n"
     "• `!add timer <pseudo ou identifiant>` → ajoute un essai supplémentaire à un joueur\n"
     "• `!add timer all` → ajoute un essai supplémentaire à tout le monde"
 )
@@ -403,6 +405,8 @@ async def restaurer_historique(guild: discord.Guild) -> None:
             if genre == "reset":
                 if periode_de(valeur) == periode_courante:
                     essais.clear()
+                    bonus.clear()
+                    bonus_tous = 0
                 continue
             if genre == "timer_joueur":
                 uid_t, ts_t = valeur
@@ -547,7 +551,8 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
     if not requete:
         await channel.send(
             "Utilisation :\n• `!star reset <pseudo ou identifiant>` → efface un joueur\n"
-            "• `!star reset hist` → efface tout l'historique"
+            "• `!star reset hist` → efface tout l'historique\n"
+            "• `!star reset timer all` → remet les timers de tout le monde à zéro"
         )
         return
     ts = int(maintenant().timestamp())
@@ -563,6 +568,22 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
         logger.info(f"Historique entièrement effacé par {auteur} ({nb} propositions)")
         await channel.send(f"🧹 Historique effacé : {nb} propositions de {nj} joueurs. Tout le monde peut rejouer.")
         await envoyer_marqueur(guild, "🧹 Historique entièrement effacé", auteur, f"purge · {ts}", f"{nb} propositions, {nj} joueurs")
+        return
+
+    if " ".join(mots(requete)) == "timer all":
+        async with verrou:
+            rafraichir_periode()
+            nb = len(essais)
+            essais.clear()
+            bonus.clear()
+            bonus_tous = 0
+            attend_reponse.clear()
+        logger.info(f"Timers de tout le monde réinitialisés par {auteur} ({nb} joueurs concernés)")
+        await channel.send(
+            f"⏱️ Timers de **tout le monde** réinitialisés : chacun retrouve ses {MAX_ESSAIS} essais "
+            f"({nb} joueur{'s' if nb > 1 else ''} concerné{'s' if nb > 1 else ''}). L'historique est gardé."
+        )
+        await envoyer_marqueur(guild, "⏱️ Timers de tout le monde réinitialisés", auteur, f"reset · {ts}")
         return
 
     trouves = chercher_joueurs(requete)
