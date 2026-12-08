@@ -8,11 +8,12 @@
 #
 #  ADMINS (ID dans ADMIN_IDS), en message privé aussi :
 #   !admin                     affiche le menu des commandes admin
-#   !etoile joueurs            liste des joueurs, essais, trouvé ou non
-#   !etoile joueur <pseudo>    toutes les propositions d'un joueur
-#   !etoile reset <pseudo>     efface l'historique d'un joueur (et lui rend sa tentative)
-#   !etoile reset tout         efface TOUT l'historique (après confirmation)
-#   !resettimer <pseudo>       remet à zéro le timer d'UN joueur (il peut rejouer, historique gardé)
+#   !star all                  liste des joueurs, essais, trouvé ou non
+#   !star <pseudo ou id>       toutes les propositions d'un joueur
+#   !star reset <pseudo ou id> efface l'historique d'un joueur (il peut rejouer)
+#   !star reset hist           efface TOUT l'historique des joueurs
+#   !add timer <pseudo ou id>  ajoute un essai supplémentaire à un joueur (période en cours)
+#   !add timer all             ajoute un essai supplémentaire à tout le monde (période en cours)
 #
 #  Variables d'environnement (Render → Environment) :
 #   DISCORD_TOKEN    le token du bot
@@ -171,6 +172,8 @@ BONNE, MAUVAISE, REFUSEE = "bonne", "mauvaise", "refusee"
 # ---------- Mémoire ----------
 # Reconstruite au démarrage depuis le salon de log (si LOG_CHANNEL_ID est défini).
 historique: list[dict] = []    # toutes les propositions : ts, uid, nom, user, statut, texte
+bonus: dict[int, int] = {}     # joueur -> essais supplémentaires accordés pour la période en cours
+bonus_tous: int = 0            # essais supplémentaires accordés à tout le monde pour la période en cours
 essais: dict[int, int] = {}    # joueur -> nb d'essais déjà utilisés pendant la période en cours
 attend_reponse: set[int] = set()  # a tapé !réponse et doit envoyer sa réponse
 periode_courante: str = ""
@@ -192,27 +195,39 @@ REFUS_ADMIN = "🔒 Cette commande est réservée aux admins."
 
 MENU_ADMIN = (
     "🔒 **Menu admin**\n"
-    "• `!etoile joueurs` → la liste des joueurs (guilde ou non, essais, trouvé ou non, dernier essai)\n"
-    "• `!etoile joueur <pseudo ou identifiant>` → toutes les propositions d'un joueur\n"
-    "• `!etoile reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
-    "• `!etoile reset tout` → efface TOUT l'historique des joueurs\n"
-    "• `!resettimer <pseudo ou identifiant>` → remet à zéro le timer d'un joueur seulement "
-    "(il retrouve tous ses essais, son historique est gardé)"
+    "• `!star all` → la liste des joueurs (guilde ou non, essais, trouvé ou non, dernier essai)\n"
+    "• `!star <pseudo ou identifiant>` → toutes les propositions d'un joueur\n"
+    "• `!star reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
+    "• `!star reset hist` → efface TOUT l'historique des joueurs\n"
+    "• `!add timer <pseudo ou identifiant>` → ajoute un essai supplémentaire à un joueur\n"
+    "• `!add timer all` → ajoute un essai supplémentaire à tout le monde"
 )
 
 INVITE_REPONSE = (
-    "✍️ Envoie maintenant ta réponse dans ton prochain message : un seul mot est attendu" 
-    f"\n⚠️ **{libelle_quota().capitalize()} par période de 24 h** (de midi à midi) : réfléchis bien !"
+    "✍️ Envoie maintenant ta réponse dans ton prochain message : ce que tu vois sur l'image, "
+    "et le nom de ton personnage si tu es de la guilde.\n"
+    f"⚠️ **{libelle_quota().capitalize()} par période de 24 h** (de midi à midi) : réfléchis bien !"
 )
 
 
+def limite_essais(uid: int) -> int:
+    """Nombre d'essais autorisés à ce joueur sur la période en cours (quota + bonus)."""
+    return MAX_ESSAIS + bonus.get(uid, 0) + bonus_tous
+
+
+def essais_epuises(uid: int) -> bool:
+    return essais.get(uid, 0) >= limite_essais(uid)
+
+
 def rafraichir_periode() -> None:
-    """Vide la liste des tentatives quand une nouvelle période (midi) commence."""
-    global periode_courante
+    """Remet les compteurs à zéro quand une nouvelle période (midi) commence."""
+    global periode_courante, bonus_tous
     actuelle = periode_id(maintenant())
     if actuelle != periode_courante:
         periode_courante = actuelle
         essais.clear()
+        bonus.clear()
+        bonus_tous = 0
         logger.info(f"Nouvelle période : {actuelle}")
 
 
@@ -226,9 +241,10 @@ def lire_commande(texte: str) -> tuple[str, str]:
     return commande, (morceaux[1].strip() if len(morceaux) > 1 else "")
 
 
-def message_deja_tente() -> str:
+def message_deja_tente(uid: int) -> str:
     prochain = int(prochain_reset(maintenant()).timestamp())
-    quota = "ta tentative" if MAX_ESSAIS == 1 else f"tes {MAX_ESSAIS} tentatives"
+    n = limite_essais(uid)
+    quota = "ta tentative" if n == 1 else f"tes {n} tentatives"
     return f"⏳ Tu as déjà utilisé {quota}. Prochaine possible <t:{prochain}:R> (à midi)."
 
 
@@ -324,6 +340,12 @@ def lire_embed(embed):
     m = re.fullmatch(r"reset · (\d+)", pied)
     if m:
         return "reset", int(m.group(1))
+    m = re.fullmatch(r"bonus (\d+) · (\d+)", pied)
+    if m:
+        return "bonus_joueur", (int(m.group(1)), int(m.group(2)))
+    m = re.fullmatch(r"bonus all · (\d+)", pied)
+    if m:
+        return "bonus_tous", int(m.group(1))
     m = re.fullmatch(r"timer (\d+) · (\d+)", pied)
     if m:
         return "timer_joueur", (int(m.group(1)), int(m.group(2)))
@@ -365,8 +387,11 @@ async def restaurer_historique(guild: discord.Guild) -> None:
         logger.warning("Salon de log introuvable : impossible de restaurer l'historique.")
         return
 
+    global bonus_tous
     historique.clear()
     essais.clear()
+    bonus.clear()
+    bonus_tous = 0
     try:
         async for msg in canal.history(limit=None, oldest_first=True):
             if msg.author != client.user or not msg.embeds:
@@ -384,13 +409,25 @@ async def restaurer_historique(guild: discord.Guild) -> None:
                 if periode_de(ts_t) == periode_courante:
                     essais.pop(uid_t, None)
                 continue
+            if genre == "bonus_joueur":
+                uid_b, ts_b = valeur
+                if periode_de(ts_b) == periode_courante:
+                    bonus[uid_b] = bonus.get(uid_b, 0) + 1
+                continue
+            if genre == "bonus_tous":
+                if periode_de(valeur) == periode_courante:
+                    bonus_tous += 1
+                continue
             if genre == "purge_tout":
                 historique.clear()
                 essais.clear()
+                bonus.clear()
+                bonus_tous = 0
                 continue
             if genre == "purge_joueur":
                 historique[:] = [e for e in historique if e["uid"] != valeur]
                 essais.pop(valeur, None)
+                bonus.pop(valeur, None)
                 continue
             historique.append(valeur)
             if valeur["statut"] != REFUSEE and periode_de(valeur["ts"]) == periode_courante:
@@ -400,12 +437,13 @@ async def restaurer_historique(guild: discord.Guild) -> None:
         return
     logger.info(
         f"Historique restauré : {len(historique)} propositions, "
-        f"{len(essais)} joueurs ont déjà tenté sur la période en cours ({sum(essais.values())} essais utilisés)"
+        f"{len(essais)} joueurs ont déjà tenté sur la période en cours ({sum(essais.values())} essais utilisés, "
+        f"bonus : {bonus_tous} pour tous, {sum(bonus.values())} individuels)"
     )
 
 
 # ================================================================
-# COMMANDES ADMIN : !etoile ...
+# COMMANDES ADMIN : !star ... et !add timer ...
 # ================================================================
 def fmt_heure(ts: int) -> str:
     return datetime.fromtimestamp(ts, FUSEAU).strftime("%d/%m %H:%M")
@@ -479,11 +517,11 @@ async def cmd_joueurs(channel, guild) -> None:
 
 async def cmd_joueur(channel, guild, requete: str) -> None:
     if not requete:
-        await channel.send("Utilisation : `!etoile joueur <pseudo ou identifiant>`")
+        await channel.send("Utilisation : `!star <pseudo ou identifiant>`")
         return
     trouves = chercher_joueurs(requete)
     if not trouves:
-        await channel.send("Aucun joueur trouvé. Essaie avec le pseudo, le nom d'utilisateur ou l'identifiant (`!etoile joueurs` pour la liste).")
+        await channel.send("Aucun joueur trouvé. Essaie avec le pseudo, le nom d'utilisateur ou l'identifiant (`!star all` pour la liste).")
         return
     connus = joueurs_connus()
     if len(trouves) > 1:
@@ -505,19 +543,22 @@ async def cmd_joueur(channel, guild, requete: str) -> None:
 
 
 async def cmd_reset(channel, guild, auteur, requete: str) -> None:
+    global bonus_tous
     if not requete:
         await channel.send(
-            "Utilisation :\n• `!etoile reset <pseudo ou identifiant>` → efface un joueur\n"
-            "• `!etoile reset tout` → efface tout l'historique"
+            "Utilisation :\n• `!star reset <pseudo ou identifiant>` → efface un joueur\n"
+            "• `!star reset hist` → efface tout l'historique"
         )
         return
     ts = int(maintenant().timestamp())
 
-    if " ".join(mots(requete)) == "tout":
+    if " ".join(mots(requete)) == "hist":
         async with verrou:
             nb, nj = len(historique), len(joueurs_connus())
             historique.clear()
             essais.clear()
+            bonus.clear()
+            bonus_tous = 0
             attend_reponse.clear()
         logger.info(f"Historique entièrement effacé par {auteur} ({nb} propositions)")
         await channel.send(f"🧹 Historique effacé : {nb} propositions de {nj} joueurs. Tout le monde peut rejouer.")
@@ -526,7 +567,7 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
 
     trouves = chercher_joueurs(requete)
     if not trouves:
-        await channel.send("Aucun joueur trouvé (voir `!etoile joueurs`).")
+        await channel.send("Aucun joueur trouvé (voir `!star all`).")
         return
     connus = joueurs_connus()
     if len(trouves) > 1:
@@ -540,22 +581,48 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
         nb = sum(1 for e in historique if e["uid"] == uid)
         historique[:] = [e for e in historique if e["uid"] != uid]
         essais.pop(uid, None)
+        bonus.pop(uid, None)
         attend_reponse.discard(uid)
     logger.info(f"Historique de {nom} ({uid}) effacé par {auteur} ({nb} propositions)")
     await channel.send(f"🧹 Historique de **{nom}** effacé ({nb} propositions). Il peut rejouer tout de suite.")
     await envoyer_marqueur(guild, f"🧹 Historique effacé : {nom}", auteur, f"purge {uid} · {ts}", f"{nb} propositions")
 
 
-async def cmd_timer(channel, guild, auteur, requete: str) -> None:
-    """Remet à zéro le timer d'un seul joueur (son historique n'est pas touché)."""
+async def cmd_add_timer(channel, guild, auteur, requete: str) -> None:
+    """Ajoute un essai supplémentaire (valable jusqu'à midi) à un joueur ou à tout le monde."""
+    global bonus_tous
     if not requete:
-        await channel.send("Utilisation : `!resettimer <pseudo ou identifiant>`")
+        await channel.send(
+            "Utilisation :\n• `!add timer <pseudo ou identifiant>` → un essai de plus pour un joueur\n"
+            "• `!add timer all` → un essai de plus pour tout le monde"
+        )
         return
+    ts = int(maintenant().timestamp())
+
+    if " ".join(mots(requete)) == "all":
+        async with verrou:
+            rafraichir_periode()
+            bonus_tous += 1
+            total = MAX_ESSAIS + bonus_tous
+        logger.info(f"Essai supplémentaire pour tout le monde, par {auteur}")
+        await channel.send(
+            f"➕ Un essai supplémentaire a été ajouté pour **tout le monde** (jusqu'à midi). "
+            f"Chacun a maintenant {total} essais, plus les bonus individuels."
+        )
+        await envoyer_marqueur(guild, "➕ Essai supplémentaire pour tout le monde", auteur, f"bonus all · {ts}")
+        return
+
+    connus = joueurs_connus()
     trouves = chercher_joueurs(requete)
     if not trouves:
-        await channel.send("Aucun joueur trouvé (voir `!etoile joueurs`).")
-        return
-    connus = joueurs_connus()
+        # joueur qui n'a encore rien proposé : on accepte son identifiant s'il est sur le serveur
+        m = re.search(r"<@!?(\d+)>", requete) or re.search(r"\b(\d{15,20})\b", requete)
+        membre = guild.get_member(int(m.group(1))) if (m and guild) else None
+        if membre is None:
+            await channel.send("Aucun joueur trouvé (voir `!star all`).")
+            return
+        trouves = [membre.id]
+        connus[membre.id] = {"nom": membre.display_name, "user": membre.name}
     if len(trouves) > 1:
         lignes = [f"• {connus[u]['nom']} (@{connus[u]['user']}) — `{u}`" for u in trouves[:20]]
         await envoyer_long(channel, lignes, "Plusieurs joueurs correspondent, précise avec l'identifiant :")
@@ -565,29 +632,38 @@ async def cmd_timer(channel, guild, auteur, requete: str) -> None:
     nom = connus[uid]["nom"]
     async with verrou:
         rafraichir_periode()
-        avait_timer = essais.get(uid, 0) > 0
-        essais.pop(uid, None)
-        attend_reponse.discard(uid)
-    if not avait_timer:
-        await channel.send(f"ℹ️ **{nom}** n'avait pas de timer en cours : il peut déjà jouer.")
-        return
-    logger.info(f"Timer de {nom} ({uid}) réinitialisé par {auteur}")
-    await channel.send(f"⏱️ Timer de **{nom}** réinitialisé : il retrouve tous ses essais (son historique est gardé).")
-    await envoyer_marqueur(guild, f"⏱️ Timer réinitialisé : {nom}", auteur,
-                           f"timer {uid} · {int(maintenant().timestamp())}")
+        bonus[uid] = bonus.get(uid, 0) + 1
+        utilises, total = essais.get(uid, 0), limite_essais(uid)
+    logger.info(f"Essai supplémentaire pour {nom} ({uid}), par {auteur}")
+    await channel.send(
+        f"➕ Un essai supplémentaire a été ajouté à **{nom}** (jusqu'à midi). "
+        f"Il a maintenant {total} essais, dont {utilises} déjà utilisé{'s' if utilises > 1 else ''}."
+    )
+    await envoyer_marqueur(guild, f"➕ Essai supplémentaire : {nom}", auteur, f"bonus {uid} · {ts}")
 
 
-async def commande_etoile(channel, arguments: str, guild=None, auteur=None) -> None:
+async def commande_star(channel, arguments: str, guild=None, auteur=None) -> None:
+    """!star all | !star <pseudo> | !star reset <pseudo> | !star reset hist"""
+    arguments = arguments.strip()
     sous, _, reste = arguments.partition(" ")
-    sous = " ".join(mots(sous))
-    if sous == "joueurs":
+    sous_norm = " ".join(mots(sous))
+    if not arguments:
+        await channel.send(MENU_ADMIN)
+    elif " ".join(mots(arguments)) == "all":
         await cmd_joueurs(channel, guild)
-    elif sous == "joueur":
-        await cmd_joueur(channel, guild, reste.strip())
-    elif sous == "reset":
+    elif sous_norm == "reset":
         await cmd_reset(channel, guild, auteur, reste.strip())
     else:
-        await channel.send(MENU_ADMIN.strip())
+        await cmd_joueur(channel, guild, arguments)   # tout le reste = un pseudo ou un identifiant
+
+
+async def commande_add(channel, arguments: str, guild=None, auteur=None) -> None:
+    """!add timer <pseudo> | !add timer all"""
+    sous, _, reste = arguments.strip().partition(" ")
+    if " ".join(mots(sous)) == "timer":
+        await cmd_add_timer(channel, guild, auteur, reste.strip())
+    else:
+        await channel.send(MENU_ADMIN)
 
 
 # ================================================================
@@ -621,7 +697,7 @@ async def tenter_reponse(message: discord.Message, texte: str) -> None:
     # Nombre d essais limité par période : on vérifie et on enregistre d un bloc
     async with verrou:
         rafraichir_periode()
-        if essais.get(member.id, 0) >= MAX_ESSAIS:
+        if essais_epuises(member.id):
             statut = REFUSEE
         else:
             statut = BONNE if reponse_correcte(texte) else MAUVAISE
@@ -639,7 +715,7 @@ async def tenter_reponse(message: discord.Message, texte: str) -> None:
     logger.info(f"Tentative de {member} ({member.id}) : {statut} — {texte!r}")
 
     if statut == REFUSEE:
-        await message.channel.send(message_deja_tente())
+        await message.channel.send(message_deja_tente(member.id))
     else:
         await message.channel.send("Bonne réponse" if statut == BONNE else "Mauvaise réponse")
     await envoyer_log(guild, member, entree)
@@ -681,16 +757,16 @@ async def on_message(message: discord.Message):
         attend_reponse.discard(uid)  # toute commande annule une réponse en attente
 
     # ---------- commandes admin ----------
-    if est_admin and commande in ("!resettimer", "!sudoshad"):  # !sudoshad = ancien nom, gardé comme raccourci
-        await cmd_timer(message.channel, client.get_guild(SERVER_ID), message.author, arguments)
-        return
-
     if commande == "!admin":
         await message.channel.send(MENU_ADMIN if est_admin else REFUS_ADMIN)
         return
 
-    if est_admin and commande == "!etoile":
-        await commande_etoile(message.channel, arguments, client.get_guild(SERVER_ID), message.author)
+    if est_admin and commande == "!star":
+        await commande_star(message.channel, arguments, client.get_guild(SERVER_ID), message.author)
+        return
+
+    if est_admin and commande == "!add":
+        await commande_add(message.channel, arguments, client.get_guild(SERVER_ID), message.author)
         return
 
     # ---------- !réponse ----------
@@ -700,9 +776,9 @@ async def on_message(message: discord.Message):
             return
         async with verrou:                  # "!réponse" seul : on attend le message suivant
             rafraichir_periode()
-            deja = essais.get(uid, 0) >= MAX_ESSAIS
+            deja = essais_epuises(uid)
         if deja:
-            await message.channel.send(message_deja_tente())
+            await message.channel.send(message_deja_tente(uid))
             return
         attend_reponse.add(uid)
         await message.channel.send(INVITE_REPONSE)
