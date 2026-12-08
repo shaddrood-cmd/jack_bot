@@ -13,8 +13,8 @@
 #   !star reset <pseudo ou id> efface l'historique d'un joueur (il peut rejouer)
 #   !star reset hist           efface TOUT l'historique des joueurs
 #   !star reset timer all      remet les timers de tout le monde à zéro (historique gardé)
-#   !add timer <pseudo ou id>  ajoute un essai supplémentaire à un joueur (période en cours)
-#   !add timer all             ajoute un essai supplémentaire à tout le monde (période en cours)
+#   !add timer <pseudo ou id> <nombre>   ajoute ce nombre d'essais supplémentaires à un joueur (jusqu'à midi)
+#   !add timer all <nombre>              ajoute ce nombre d'essais supplémentaires à tout le monde (jusqu'à midi)
 #
 #  Variables d'environnement (Render → Environment) :
 #   DISCORD_TOKEN    le token du bot
@@ -201,8 +201,8 @@ MENU_ADMIN = (
     "• `!star reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
     "• `!star reset hist` → efface TOUT l'historique des joueurs\n"
     f"• `!star reset timer all` → remet les timers de tout le monde à zéro (chacun retrouve ses {MAX_ESSAIS} essais, l'historique est gardé)\n"
-    "• `!add timer <pseudo ou identifiant>` → ajoute un essai supplémentaire à un joueur\n"
-    "• `!add timer all` → ajoute un essai supplémentaire à tout le monde"
+    "• `!add timer <pseudo ou identifiant> <nombre d'essais>` → ajoute ce nombre d'essais supplémentaires à un joueur\n"
+    "• `!add timer all <nombre d'essais>` → ajoute ce nombre d'essais supplémentaires à tout le monde"
 )
 
 INVITE_REPONSE = (
@@ -342,12 +342,18 @@ def lire_embed(embed):
     m = re.fullmatch(r"reset · (\d+)", pied)
     if m:
         return "reset", int(m.group(1))
-    m = re.fullmatch(r"bonus (\d+) · (\d+)", pied)
+    m = re.fullmatch(r"bonus (\d+) \+(\d+) · (\d+)", pied)
     if m:
-        return "bonus_joueur", (int(m.group(1)), int(m.group(2)))
-    m = re.fullmatch(r"bonus all · (\d+)", pied)
+        return "bonus_joueur", (int(m.group(1)), int(m.group(3)), int(m.group(2)))
+    m = re.fullmatch(r"bonus all \+(\d+) · (\d+)", pied)
     if m:
-        return "bonus_tous", int(m.group(1))
+        return "bonus_tous", (int(m.group(2)), int(m.group(1)))
+    m = re.fullmatch(r"bonus (\d+) · (\d+)", pied)           # ancien format : 1 essai
+    if m:
+        return "bonus_joueur", (int(m.group(1)), int(m.group(2)), 1)
+    m = re.fullmatch(r"bonus all · (\d+)", pied)               # ancien format : 1 essai
+    if m:
+        return "bonus_tous", (int(m.group(1)), 1)
     m = re.fullmatch(r"timer (\d+) · (\d+)", pied)
     if m:
         return "timer_joueur", (int(m.group(1)), int(m.group(2)))
@@ -414,13 +420,14 @@ async def restaurer_historique(guild: discord.Guild) -> None:
                     essais.pop(uid_t, None)
                 continue
             if genre == "bonus_joueur":
-                uid_b, ts_b = valeur
+                uid_b, ts_b, n_b = valeur
                 if periode_de(ts_b) == periode_courante:
-                    bonus[uid_b] = bonus.get(uid_b, 0) + 1
+                    bonus[uid_b] = bonus.get(uid_b, 0) + n_b
                 continue
             if genre == "bonus_tous":
-                if periode_de(valeur) == periode_courante:
-                    bonus_tous += 1
+                ts_b, n_b = valeur
+                if periode_de(ts_b) == periode_courante:
+                    bonus_tous += n_b
                 continue
             if genre == "purge_tout":
                 historique.clear()
@@ -609,35 +616,59 @@ async def cmd_reset(channel, guild, auteur, requete: str) -> None:
     await envoyer_marqueur(guild, f"🧹 Historique effacé : {nom}", auteur, f"purge {uid} · {ts}", f"{nb} propositions")
 
 
+NB_MAX_BONUS = 20  # garde-fou contre une faute de frappe (ex. un identifiant pris pour un nombre)
+
+
+def separer_nombre(requete: str):
+    """'jack 3' -> ('jack', 3) ; 'all 2' -> ('all', 2) ; 'jack' -> ('jack', None).
+
+    Le nombre est le DERNIER mot, s'il est composé de 1 à 3 chiffres (un identifiant Discord n'est pas pris pour un nombre).
+    """
+    morceaux = requete.split()
+    if len(morceaux) >= 2 and re.fullmatch(r"\+?\d{1,3}", morceaux[-1]):
+        return " ".join(morceaux[:-1]), int(morceaux[-1])
+    return requete.strip(), None
+
+
+def pluriel_essais(n: int) -> str:
+    return "Un essai supplémentaire a été ajouté" if n == 1 else f"{n} essais supplémentaires ont été ajoutés"
+
+
 async def cmd_add_timer(channel, guild, auteur, requete: str) -> None:
-    """Ajoute un essai supplémentaire (valable jusqu'à midi) à un joueur ou à tout le monde."""
+    """Ajoute des essais supplémentaires (valables jusqu'à midi) à un joueur ou à tout le monde."""
     global bonus_tous
-    if not requete:
+    cible, n = separer_nombre(requete)
+    if not cible or n is None:
         await channel.send(
-            "Utilisation :\n• `!add timer <pseudo ou identifiant>` → un essai de plus pour un joueur\n"
-            "• `!add timer all` → un essai de plus pour tout le monde"
+            "Utilisation :\n"
+            "• `!add timer <pseudo ou identifiant> <nombre d'essais>` → ex : `!add timer Shad 2`\n"
+            "• `!add timer all <nombre d'essais>` → ex : `!add timer all 1`"
         )
         return
+    if not 1 <= n <= NB_MAX_BONUS:
+        await channel.send(f"⚠️ Le nombre d'essais doit être compris entre 1 et {NB_MAX_BONUS}.")
+        return
     ts = int(maintenant().timestamp())
+    essais_txt = "essai" if n == 1 else "essais"
 
-    if " ".join(mots(requete)) == "all":
+    if " ".join(mots(cible)) == "all":
         async with verrou:
             rafraichir_periode()
-            bonus_tous += 1
+            bonus_tous += n
             total = MAX_ESSAIS + bonus_tous
-        logger.info(f"Essai supplémentaire pour tout le monde, par {auteur}")
+        logger.info(f"+{n} essai(s) pour tout le monde, par {auteur}")
         await channel.send(
-            f"➕ Un essai supplémentaire a été ajouté pour **tout le monde** (jusqu'à midi). "
+            f"➕ {pluriel_essais(n)} pour **tout le monde** (jusqu'à midi). "
             f"Chacun a maintenant {total} essais, plus les bonus individuels."
         )
-        await envoyer_marqueur(guild, "➕ Essai supplémentaire pour tout le monde", auteur, f"bonus all · {ts}")
+        await envoyer_marqueur(guild, f"➕ +{n} {essais_txt} pour tout le monde", auteur, f"bonus all +{n} · {ts}")
         return
 
     connus = joueurs_connus()
-    trouves = chercher_joueurs(requete)
+    trouves = chercher_joueurs(cible)
     if not trouves:
         # joueur qui n'a encore rien proposé : on accepte son identifiant s'il est sur le serveur
-        m = re.search(r"<@!?(\d+)>", requete) or re.search(r"\b(\d{15,20})\b", requete)
+        m = re.search(r"<@!?(\d+)>", cible) or re.search(r"\b(\d{15,20})\b", cible)
         membre = guild.get_member(int(m.group(1))) if (m and guild) else None
         if membre is None:
             await channel.send("Aucun joueur trouvé (voir `!star all`).")
@@ -653,14 +684,14 @@ async def cmd_add_timer(channel, guild, auteur, requete: str) -> None:
     nom = connus[uid]["nom"]
     async with verrou:
         rafraichir_periode()
-        bonus[uid] = bonus.get(uid, 0) + 1
+        bonus[uid] = bonus.get(uid, 0) + n
         utilises, total = essais.get(uid, 0), limite_essais(uid)
-    logger.info(f"Essai supplémentaire pour {nom} ({uid}), par {auteur}")
+    logger.info(f"+{n} essai(s) pour {nom} ({uid}), par {auteur}")
     await channel.send(
-        f"➕ Un essai supplémentaire a été ajouté à **{nom}** (jusqu'à midi). "
+        f"➕ {pluriel_essais(n)} à **{nom}** (jusqu'à midi). "
         f"Il a maintenant {total} essais, dont {utilises} déjà utilisé{'s' if utilises > 1 else ''}."
     )
-    await envoyer_marqueur(guild, f"➕ Essai supplémentaire : {nom}", auteur, f"bonus {uid} · {ts}")
+    await envoyer_marqueur(guild, f"➕ +{n} {essais_txt} : {nom}", auteur, f"bonus {uid} +{n} · {ts}")
 
 
 async def commande_star(channel, arguments: str, guild=None, auteur=None) -> None:
