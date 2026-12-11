@@ -9,7 +9,8 @@
 #  ADMINS (ID dans ADMIN_IDS), en message privé aussi :
 #   !admin                     affiche le menu des commandes admin
 #   !star all                  liste des joueurs, essais, trouvé ou non
-#   !star <pseudo ou id>       toutes les propositions d'un joueur
+#   !star ans <pseudo ou id>   toutes les propositions d'un joueur
+#   !star ans all              toutes les propositions de tous les joueurs
 #   !star reset <pseudo ou id> efface l'historique d'un joueur (il peut rejouer)
 #   !star reset hist           efface TOUT l'historique des joueurs
 #   !star reset timer all      remet les timers de tout le monde à zéro (historique gardé)
@@ -197,7 +198,8 @@ REFUS_ADMIN = "🔒 Cette commande est réservée aux admins."
 MENU_ADMIN = (
     "🔒 **Menu admin**\n"
     "• `!star all` → la liste des joueurs (guilde ou non, essais, trouvé ou non, dernier essai)\n"
-    "• `!star <pseudo ou identifiant>` → toutes les propositions d'un joueur\n"
+    "• `!star ans <pseudo ou identifiant>` → toutes les propositions d'un joueur\n"
+    "• `!star ans all` → toutes les propositions de tous les joueurs\n"
     "• `!star reset <pseudo ou identifiant>` → efface l'historique d'un joueur (il peut rejouer)\n"
     "• `!star reset hist` → efface TOUT l'historique des joueurs\n"
     f"• `!star reset timer all` → remet les timers de tout le monde à zéro (chacun retrouve ses {MAX_ESSAIS} essais, l'historique est gardé)\n"
@@ -527,7 +529,7 @@ async def cmd_joueurs(channel, guild) -> None:
 
 async def cmd_joueur(channel, guild, requete: str) -> None:
     if not requete:
-        await channel.send("Utilisation : `!star <pseudo ou identifiant>`")
+        await channel.send("Utilisation : `!star ans <pseudo ou identifiant>` (ou `!star ans all` pour tout le monde)")
         return
     trouves = chercher_joueurs(requete)
     if not trouves:
@@ -550,6 +552,21 @@ async def cmd_joueur(channel, guild, requete: str) -> None:
         f"{'✅ a trouvé' if j['trouve'] else '❌ pas trouvé'} — {len(lignes)} proposition(s) :"
     )
     await envoyer_long(channel, lignes, entete)
+
+
+async def cmd_propositions(channel) -> None:
+    """Toutes les propositions de tous les joueurs, de la plus ancienne à la plus récente."""
+    if not historique:
+        await channel.send("Aucune proposition pour l'instant.")
+        return
+    lignes = [
+        f"{fmt_heure(e['ts'])} — **{court(e['nom'], 40)}** — {ETIQUETTE[e['statut']]} — « {court(e['texte'], 120)} »"
+        for e in historique
+    ]
+    await envoyer_long(
+        channel, lignes,
+        f"📜 **{len(historique)} propositions** de {len(joueurs_connus())} joueurs, de la plus ancienne à la plus récente :",
+    )
 
 
 async def cmd_reset(channel, guild, auteur, requete: str) -> None:
@@ -694,7 +711,7 @@ async def cmd_add_timer(channel, guild, auteur, requete: str) -> None:
 
 
 async def commande_star(channel, arguments: str, guild=None, auteur=None) -> None:
-    """!star all | !star <pseudo> | !star reset <pseudo> | !star reset hist"""
+    """!star all | !star ans <pseudo> | !star ans all | !star reset <pseudo> | !star reset hist | !star reset timer all"""
     arguments = arguments.strip()
     sous, _, reste = arguments.partition(" ")
     sous_norm = " ".join(mots(sous))
@@ -702,10 +719,15 @@ async def commande_star(channel, arguments: str, guild=None, auteur=None) -> Non
         await channel.send(MENU_ADMIN)
     elif " ".join(mots(arguments)) == "all":
         await cmd_joueurs(channel, guild)
+    elif sous_norm == "ans":
+        if " ".join(mots(reste)) == "all":
+            await cmd_propositions(channel)
+        else:
+            await cmd_joueur(channel, guild, reste.strip())   # un pseudo ou un identifiant
     elif sous_norm == "reset":
         await cmd_reset(channel, guild, auteur, reste.strip())
     else:
-        await cmd_joueur(channel, guild, arguments)   # tout le reste = un pseudo ou un identifiant
+        await channel.send(MENU_ADMIN)
 
 
 async def commande_add(channel, arguments: str, guild=None, auteur=None) -> None:
